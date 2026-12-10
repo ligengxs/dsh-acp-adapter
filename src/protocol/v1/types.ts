@@ -103,9 +103,11 @@ export type AcpSubagentSessionUpdate =
       readonly _meta?: Record<string, unknown> | null
     }
 
-/** ACP notification plus the negotiated draft native-subagent variants. */
+import type { AcpCursorUpdate } from '../../contract/fork-point.ts'
+
+/** ACP notification plus the negotiated draft variants. */
 export type AcpSessionNotification = Omit<acp.SessionNotification, 'update'> & {
-  readonly update: acp.SessionNotification['update'] | AcpSubagentSessionUpdate
+  readonly update: acp.SessionNotification['update'] | AcpSubagentSessionUpdate | AcpCursorUpdate
 }
 
 /** `session/update` 通知监听器。 */

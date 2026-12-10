@@ -38,6 +38,7 @@
 /// <reference types="node" />
 
 import os from 'node:os'
+import type { AcpActivityWindowPageView } from '../contract/remote.ts'
 import type { AcpCreatedAgentSession } from '../contract/created-agent-session.ts'
 import { AccountUsageService } from './account/service.ts'
 import type { AcpHandoffCommand, AcpHandoffTarget, AcpHandoffView } from '../contract/handoff.ts'
@@ -440,6 +441,13 @@ export interface AcpRemoteServiceDeps {
       limit: number,
       filter?: AcpActivityFilterView,
       throughRevision?: number,
+    ) => Promise<readonly AcpActivityView[]>
+    readonly currentPage?: (
+      sessionId: string,
+      afterActivitySeq: number,
+      limit: number,
+      filter: AcpActivityFilterView,
+      throughRevision: number,
     ) => Promise<readonly AcpActivityView[]>
     readonly head: (sessionId: string, filter?: AcpActivityFilterView) => Promise<number>
     /** Delivers each committed revision at most once and in ascending revision order. */
@@ -901,6 +909,47 @@ export class AcpRemoteService extends TypertRemoteService {
     return { sessionId, activities: activities.map(activitySummary), head }
   }
 
+  /** Fetch only the current rows belonging to a conversation window already loaded by DSH. */
+  @Remote
+  async activityCurrentPage(
+    sessionId: string,
+    request: {
+      readonly ownerDshSessionId: string
+      readonly promptAnchorMessageId: string
+      readonly afterActivitySeq?: number
+      readonly limit?: number
+      readonly snapshotHead?: number
+    },
+    signal?: AbortSignal,
+  ): Promise<AcpActivityWindowPageView> {
+    signal?.throwIfAborted()
+    await this.requireActivityRead(sessionId)
+    const source = this.resolved.activityTimeline
+    if (source?.currentPage === undefined)
+      throw acpRemoteFailure('config', 'ACP activity window paging is unavailable on this host')
+    const filter = {
+      ownerDshSessionId: request.ownerDshSessionId,
+      promptAnchorMessageId: request.promptAnchorMessageId,
+    }
+    const limit = request.limit ?? 100
+    validateActivityReadRequest(limit, filter)
+    if (!request.ownerDshSessionId || !request.promptAnchorMessageId)
+      throw badRequest('ACP activity window identity is invalid')
+    const after = request.afterActivitySeq ?? 0
+    const head = request.snapshotHead ?? (await source.head(sessionId, filter))
+    if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(head) || head < 0)
+      throw badRequest('ACP activity window cursor is invalid')
+    const rows = await source.currentPage(sessionId, after, limit + 1, filter, head)
+    signal?.throwIfAborted()
+    const page = rows.slice(0, limit)
+    return {
+      sessionId,
+      activities: page.map(activitySummary),
+      head,
+      nextActivitySeq: rows.length > limit ? page.at(-1)!.activitySeq : null,
+    }
+  }
+
   /** Exact immutable revision; use the same ownership gate as journal reads. */
   @Remote
   async activityDetail(
@@ -989,7 +1038,8 @@ export class AcpRemoteService extends TypertRemoteService {
   @Remote({ mode: 'stream' })
   async *activityFollow(
     sessionId: string,
-    request: { readonly limit?: number; readonly filter?: AcpActivityFilterView } | undefined,
+    request:
+      { readonly limit?: number; readonly filter?: AcpActivityFilterView; readonly liveOnly?: boolean } | undefined,
     signal: AbortSignal,
   ): AsyncIterable<AcpActivityJournalFrame> {
     validateActivitySessionId(sessionId)
@@ -1048,7 +1098,7 @@ export class AcpRemoteService extends TypertRemoteService {
       lastDeliveredRevision = openingHead
       const current = new Map<string, AcpActivityView>()
       let cursor = 0
-      while (cursor < openingHead) {
+      while (request?.liveOnly !== true && cursor < openingHead) {
         const before = cursor
         const page = await source.page(sessionId, cursor, limit, undefined)
         if (signal.aborted) return

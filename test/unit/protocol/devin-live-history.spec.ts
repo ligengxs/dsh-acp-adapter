@@ -392,7 +392,16 @@ describe('isolated Devin history evidence', () => {
 
   it('limits nodes, selected bytes and database bytes without silently returning partial success', () => {
     const nodes = fixture()
-    for (let id = 0; id <= DEVIN_HISTORY_MAX_NODES; id++) nodes.insert(id, null, { role: 'user', content: '' })
+    const writer = new DatabaseSync(nodes.databasePath)
+    try {
+      writer.exec('BEGIN')
+      const insert = writer.prepare('INSERT INTO message_nodes VALUES(?, ?, ?, ?)')
+      for (let id = 0; id <= DEVIN_HISTORY_MAX_NODES; id++)
+        insert.run('private-acp-id', id, null, JSON.stringify({ role: 'user', content: '' }))
+      writer.exec('COMMIT')
+    } finally {
+      writer.close()
+    }
     expect(readDevinHistory(nodes.scope)).toMatchObject({ status: 'limited', reason: 'history-limit' })
     const value = fixture()
     value.insert(1, null, { role: 'user', content: secret })

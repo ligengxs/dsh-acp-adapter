@@ -15,7 +15,7 @@ import {
   readSessionFacts,
   sessionFactsReader,
 } from '../../../src/host/composition/session-facts.ts'
-import { sessionFactsSchema, initialSessionFacts } from '../../../src/domain/session/session-facts.ts'
+import { sessionFactsSchema, initialSessionFacts, applySessionFact } from '../../../src/domain/session/session-facts.ts'
 import type { AcpReplayPayloadV1 } from '../../../src/domain/session/acp-replay-payload.ts'
 
 const replay = (owner: string, agent = `agent-${owner}`): AcpReplayPayloadV1 => ({
@@ -88,6 +88,36 @@ function checkpointSeq(rows: ReturnType<Context['sessionProjections']['checkpoin
 }
 
 describe('ACP execution SessionProjection integration', () => {
+  it.each(['user/message', 'assistant/message', 'tool/call', 'tool/result', 'request/header'])(
+    'invalidates a fork marker when the inherited seed later includes %s',
+    (type) => {
+      const payload = { ...replay('source'), historyForkPoint: { kind: 'cursor' as const, cursorId: 'cursor-a' } }
+      let state = applySessionFact(initialSessionFacts(3), {
+        seq: 0,
+        type: 'assistant/message',
+        data: { message: { source: { replayState: { response: payload } } } },
+      })
+      expect(state.forkReplay).toEqual(payload)
+      state = applySessionFact(state, { seq: 1, type, data: { id: 'unrepresented-message' } })
+      state = applySessionFact(state, { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+      expect(state.forkReplay).toBeNull()
+      expect(state.inheritedRemaining).toBe(0)
+    },
+  )
+
+  it('preserves an exact marker across native step and turn closing events', () => {
+    const payload = { ...replay('source'), historyForkPoint: { kind: 'cursor' as const, cursorId: 'cursor-a' } }
+    let state = applySessionFact(initialSessionFacts(3), {
+      seq: 0,
+      type: 'assistant/message',
+      data: { message: { source: { replayState: { response: payload } } } },
+    })
+    state = applySessionFact(state, { seq: 1, type: 'step/end', data: { turn: 1, step: 0 } })
+    state = applySessionFact(state, { seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    expect(state.forkReplay).toEqual(payload)
+    expect(state.inheritedRemaining).toBe(0)
+  })
+
   it('publishes only an own external-record descriptor and restores it from an old checkpoint', async () => {
     const ctx = await harness()
     const parent = ctx.sessions.create(SessionId('external-record-parent'))
@@ -372,6 +402,39 @@ describe('ACP execution SessionProjection integration', () => {
     expect(restored.checkpoint.acpExecution?.val).toEqual(readSessionFacts(ctx, session))
     expect(restored.snapshot.values).toEqual({ acpExecution: { externalSubagent: false } })
   })
+
+  it.each(['answer', 'turn-end'] as const)(
+    'keeps the selected older marker through a native fork at %s',
+    async (cut) => {
+      const ctx = await harness()
+      const parent = ctx.sessions.create(SessionId(`historical-source-${cut}`))
+      const first = {
+        ...replay(parent.id),
+        committedPromptOrdinal: 1,
+        historyForkPoint: { kind: 'cursor' as const, cursorId: 'cursor-first' },
+      }
+      appendUserStep(parent, 1, 0, 'FIRST_INPUT')
+      const answer = appendReplay(parent, 1, 0, first)
+      closeStep(parent, 1, 0)
+      const boundary = cut === 'answer' ? answer.seq : parent.snapshotEvents().at(-1)!.seq
+      appendUserStep(parent, 2, 0, 'LATER_INPUT_EXCLUDED')
+      appendReplay(parent, 2, 0, {
+        ...first,
+        committedPromptOrdinal: 2,
+        historyForkPoint: { kind: 'cursor', cursorId: 'cursor-second' },
+      })
+      closeStep(parent, 2, 0)
+
+      const child = ctx.sessions.fork(parent, boundary)
+      expect(child.inheritedEventCount).toBe(boundary + 1)
+      expect(readSessionFacts(ctx, child).forkReplay).toEqual(first)
+      expect(readSessionFacts(ctx, child).inheritedRemaining).toBe(0)
+      expect(readSessionFacts(ctx, child).turnOpen).toBe(false)
+      expect(JSON.stringify(child.snapshotEvents())).not.toContain('LATER_INPUT_EXCLUDED')
+      expect(JSON.stringify(parent.snapshotEvents())).toContain('LATER_INPUT_EXCLUDED')
+      expect(parent.snapshotEvents().filter((event) => event.type === 'assistant/message')).toHaveLength(2)
+    },
+  )
 
   it('keeps fork replay markers to the inherited prefix and admits only child step ids', async () => {
     const ctx = await harness()

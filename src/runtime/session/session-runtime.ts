@@ -8,6 +8,9 @@
 /// <reference types="node" />
 
 import type * as acp from '@agentclientprotocol/sdk'
+import type { AcpHistoryForkPoint } from '../../contract/fork-point.ts'
+import { AcpPromptForkPoints, AcpSessionForkCursors } from './fork-point.ts'
+import { supportsCodexMessageFork } from '../../agents/codex.ts'
 import { isOpenCodeChildPermission } from '../../agents/opencode.ts'
 import { AcpClientConnection, supportsFork } from '../../protocol/v1/connection.ts'
 import type { AcpConnectionSpec, AcpSpawnPlanView } from '../process/types.ts'
@@ -212,7 +215,8 @@ export interface AcpSessionRuntimeOptions {
   readonly agentTurnAdoptionMs?: number
 }
 
-export type AcpForkPreDispatchCode = 'ACP_FORK_UNSUPPORTED' | 'ACP_FORK_PRECONDITION_FAILED' | 'ACP_FORK_INTENT_FAILED'
+export type AcpForkPreDispatchCode =
+  'ACP_FORK_UNSUPPORTED' | 'ACP_FORK_POINT_UNSUPPORTED' | 'ACP_FORK_PRECONDITION_FAILED' | 'ACP_FORK_INTENT_FAILED'
 
 /** A fork failure established before RPC dispatch; matching display text is not such proof. */
 export class AcpForkPreDispatchError extends Error {
@@ -221,6 +225,7 @@ export class AcpForkPreDispatchError extends Error {
   constructor(code: AcpForkPreDispatchCode, cause?: unknown) {
     const messages: Record<AcpForkPreDispatchCode, string> = {
       ACP_FORK_UNSUPPORTED: 'The ACP Agent does not advertise session/fork',
+      ACP_FORK_POINT_UNSUPPORTED: 'The ACP Agent does not support this historical fork position',
       ACP_FORK_PRECONDITION_FAILED: 'The ACP Agent no longer matches the parent binding',
       ACP_FORK_INTENT_FAILED: 'The ACP fork intent could not be persisted before dispatch',
     }
@@ -495,6 +500,28 @@ export class AcpSessionRuntime {
   private mcpLease: AcpMcpLease | undefined
   private mcpKey: unknown
   private sessionId: string | undefined
+  private completedForkPoint: AcpHistoryForkPoint | undefined
+  private forkCursors = new AcpSessionForkCursors()
+  private forkCursorSessionId: string | undefined
+
+  private sessionForkCursors(sessionId: string): AcpSessionForkCursors {
+    if (this.forkCursorSessionId !== sessionId) {
+      this.forkCursorSessionId = sessionId
+      this.forkCursors = new AcpSessionForkCursors()
+      this.completedForkPoint = undefined
+    }
+    return this.forkCursors
+  }
+
+  isHistoryForkPointAvailable(point: AcpHistoryForkPoint): boolean {
+    return point.kind === 'cursor'
+      ? this.forkCursors.available(point.cursorId)
+      : supportsCodexMessageFork(this.agentInfo)
+  }
+
+  get historyForkPoint(): AcpHistoryForkPoint | undefined {
+    return this.completedForkPoint
+  }
   private starting: RuntimeStartup | undefined
   /** Keep restore/new initialization behind process teardown. Lease shutdown is
    * allowed its own grace, but must not shorten the subprocess close ladder. */
@@ -877,6 +904,7 @@ export class AcpSessionRuntime {
     const rpcOptions = signal === undefined ? {} : { signal }
     this.replayHandler = onReplay
     this.restoringSessionId = binding.agentSessionId
+    const cursors = this.sessionForkCursors(binding.agentSessionId)
     // A cancelled runtime may retain its last controls for passive display.
     // Only this load's response or same-session updates can confirm a switch.
     if (binding.requireFreshConfig) this.configSnapshot = undefined
@@ -894,6 +922,7 @@ export class AcpSessionRuntime {
       if (caps?.loadSession !== true) {
         throw new Error('ACP agent does not advertise session/resume or session/load')
       }
+      cursors.resetForReplay()
       const response = await connection.loadSession(
         binding.agentSessionId,
         { cwd: this.options.cwd, mcpServers },
@@ -926,6 +955,7 @@ export class AcpSessionRuntime {
     },
     beforeDispatch?: () => Promise<void>,
     validateBeforeDispatch?: () => void,
+    historyForkPoint?: AcpHistoryForkPoint,
   ): Promise<acp.ForkSessionResponse> {
     if (this.agentTurnFailure !== undefined) throw this.agentTurnFailure.view.error
     if (this.sessionId !== undefined) throw new Error('ACP runtime already owns a session')
@@ -941,6 +971,8 @@ export class AcpSessionRuntime {
         throw new AcpForkPreDispatchError('ACP_FORK_PRECONDITION_FAILED')
       if (expected?.agent?.version !== undefined && connection.agentInfo?.version !== expected.agent.version)
         throw new AcpForkPreDispatchError('ACP_FORK_PRECONDITION_FAILED')
+      if (historyForkPoint?.kind === 'codex-message' && !supportsCodexMessageFork(connection.agentInfo))
+        throw new AcpForkPreDispatchError('ACP_FORK_POINT_UNSUPPORTED')
       try {
         await beforeDispatch?.()
       } catch (error) {
@@ -950,7 +982,7 @@ export class AcpSessionRuntime {
       validateBeforeDispatch?.()
       const response = await connection.forkSession(
         parentSessionId,
-        { cwd: this.options.cwd, mcpServers },
+        { cwd: this.options.cwd, mcpServers, ...(historyForkPoint === undefined ? {} : { historyForkPoint }) },
         signal === undefined ? {} : { signal },
       )
       if (
@@ -962,6 +994,7 @@ export class AcpSessionRuntime {
       }
       this.applySessionSnapshot(response)
       this.sessionId = response.sessionId
+      this.sessionForkCursors(response.sessionId)
       return response
     } catch (error) {
       await this.close().catch(() => undefined)
@@ -983,6 +1016,7 @@ export class AcpSessionRuntime {
     // this ordering, two callers can both pass the initial check and dispatch
     // overlapping RPC prompts while they await the same retained feedback.
     this.promptClaimed = true
+    this.completedForkPoint = undefined
     const promptAbort = new AbortController()
     this.promptAbort = promptAbort
     const setupSignal = signal === undefined ? promptAbort.signal : AbortSignal.any([signal, promptAbort.signal])
@@ -1085,6 +1119,7 @@ export class AcpSessionRuntime {
       ): Promise<acp.PromptResponse> => {
         remoteTurnMayHaveStarted = false
         this.wirePromptActive = true
+        const forkPoints = new AcpPromptForkPoints(this.sessionForkCursors(sessionId))
         try {
           const context: acp.ContentBlock[] = []
           const instructions = this.mcpLease?.instructions ?? null
@@ -1103,6 +1138,7 @@ export class AcpSessionRuntime {
             sessionId,
             blocks,
             (notification) => {
+              if (notification.sessionId === sessionId) forkPoints.observe(notification)
               // Qwen's discrete "background task completed" line is task state,
               // not part of the assistant answer.
               if (connection.agentInfo?.name === QWEN_AGENT_NAME && qwenTaskCompletion(notification) !== undefined)
@@ -1140,6 +1176,7 @@ export class AcpSessionRuntime {
           )
           if (response.stopReason === 'end_turn' && !setupSignal.aborted && this.connection === connection) {
             candidate.confirm()
+            this.completedForkPoint = forkPoints.completed(connection.agentInfo)
             this.deliveredMcpInstructions = instructions
           } else this.modelProjection = undefined
           return response
@@ -1520,6 +1557,7 @@ export class AcpSessionRuntime {
       if (staged?.currentModeId !== undefined) this.currentMode = staged.currentModeId
       this.applySessionSnapshot(session)
       this.sessionId = session.sessionId
+      this.sessionForkCursors(session.sessionId)
       this.deliveredMcpInstructions = null
     } catch (error) {
       if (this.connection === connection && this.connectionAbort === connectionAbort)
@@ -1694,6 +1732,12 @@ export class AcpSessionRuntime {
           }),
       onSessionUpdate: (notification) => {
         if (connectionAbort.signal.aborted) return
+        const cursor = notification.update
+        if (
+          notification.sessionId === (this.sessionId ?? this.restoringSessionId) &&
+          cursor.sessionUpdate === 'cursor_update'
+        )
+          this.sessionForkCursors(notification.sessionId).observe(cursor)
         this.stageSessionCreationUpdate(connection, connectionAbort, notification)
         this.routeAgentTurnUpdate(notification)
         this.applyUpdate(notification)

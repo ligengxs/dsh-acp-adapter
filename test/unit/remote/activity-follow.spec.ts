@@ -45,6 +45,33 @@ function createService(source: {
 }
 
 describe('ACP activity follow lifecycle', () => {
+  it('opens a live-only subscription without reading historical revisions', async () => {
+    const page = vi.fn(async () => [])
+    let listener: ((activity: AcpActivityRecord) => void) | undefined
+    const service = createService({
+      page,
+      head: async () => 100_000,
+      subscribe: (_session, _filter, subscriber) => {
+        listener = subscriber
+        return () => undefined
+      },
+    })
+    const abort = new AbortController()
+    const iterator = service.activityFollow('session-1', { liveOnly: true }, abort.signal)[Symbol.asyncIterator]()
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({
+        value: { type: 'opened', cursor: 100_000, activities: [] },
+      })
+      expect(page).not.toHaveBeenCalled()
+      const pending = iterator.next()
+      listener?.(row(100_001))
+      await expect(pending).resolves.toMatchObject({ value: { type: 'entry', activity: { revisionSeq: 100_001 } } })
+    } finally {
+      abort.abort()
+      await iterator.return?.()
+    }
+  })
+
   it('distinguishes an initial binding wait from a confirmed denial', async () => {
     const source = {
       page: async () => [],

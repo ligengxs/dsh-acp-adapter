@@ -48,8 +48,8 @@ import { CrossBackendModal } from './ui/CrossBackendModal.ts'
 import { AcpOutcomeToast } from './ui/AcpOutcomeToast.ts'
 import { AcpRecoveryDock } from './ui/AcpRecoveryDock.ts'
 import { AcpNativeForkRecovery } from './ui/AcpNativeForkRecovery.ts'
-import { AccountPlanControl } from './ui/AccountPlanControl.ts'
-import { AcpAgentControl, isNativePermissionSeat } from './ui/AcpAgentControl.ts'
+import { AcpComposerControl } from './ui/AcpComposerControl.ts'
+import { isNativePermissionSeat } from './ui/AcpAgentControl.ts'
 import {
   AcpExternalSubagentComposer,
   followExternalSubagentRecords,
@@ -714,30 +714,6 @@ async function registerUi(ctx: ClientContext): Promise<void> {
       for (const dispose of stop) dispose()
     }
   }, 'dsh-acp: composer default model')
-  const openPlans = new WeakMap<object, ReturnType<typeof createSnapshotStore<boolean>>>()
-  ctx.slots.inject('conversation.input.right', () =>
-    ctx.slots.register(
-      {
-        name: 'conversation.input.right',
-        id: 'dsh-acp-account-plan',
-        order: 90,
-        locale: 'acpActivity',
-        inject: (sessionId) => {
-          const binding = sessions.binding(sessionId)
-          const visibility = (binding && openPlans.get(binding)) ?? createSnapshotStore(false)
-          if (binding) openPlans.set(binding, visibility)
-          return {
-            getDefaultSelection,
-            watchDefaultProvider: composerDefault.watchDefaultProvider,
-            hooks: { routeOwnership: managedRoutes.store, accountSettings: settingsScope, planOpen: visibility },
-            setOpen: visibility.set,
-            read: panelWire.accountUsage,
-          }
-        },
-      },
-      AccountPlanControl,
-    ),
-  )
   ctx.slots.inject('conversation.input.left', () =>
     ctx.slots.register(
       {
@@ -749,8 +725,11 @@ async function registerUi(ctx: ClientContext): Promise<void> {
           remote: acpRemote,
           sessionAccessSource,
           streamFactory: ctx.remote,
+          getDefaultSelection,
+          read: panelWire.accountUsage,
           hooks: {
             routeOwnership: managedRoutes.store,
+            accountSettings: settingsScope,
             nativePermissionSeat: {
               getSnapshot: () => {
                 const slot = 'conversation.input.permission'
@@ -778,7 +757,7 @@ async function registerUi(ctx: ClientContext): Promise<void> {
           ...composerDefault,
         }),
       },
-      AcpAgentControl,
+      AcpComposerControl,
     ),
   )
 }

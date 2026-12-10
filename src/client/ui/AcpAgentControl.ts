@@ -1,6 +1,6 @@
 import { selectedAgentProvider, useComposerDefault, type ComposerDefaultProvider } from './composer-provider.ts'
 import { createElement as h, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { ReactNode } from 'react'
+import type { ComponentProps, ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots'
 import type { AcpRemoteLike, AcpAgentSessionSnapshotView } from '../data/acp-remote.ts'
 import { includesRoute, type UseRouteOwnership } from '../data/managed-routes.ts'
@@ -33,6 +33,12 @@ type AgentControlProps = PropsRuntime<'conversation.input.left'> &
   PropsLocale<'acpActivity'> &
   ComposerDefaultProvider & {
     readonly remote: AcpRemoteLike
+    readonly accountPlan?:
+      | {
+          readonly action: { id: string; label: string; run(): void }
+          readonly triggerProps: ComponentProps<typeof AgentSessionMenu>['triggerProps']
+        }
+      | undefined
     readonly streamFactory: RemoteStreamFactory
     readonly useRouteOwnership: UseRouteOwnership
     readonly useNativePermissionSeat: (select: (native: boolean) => boolean) => boolean
@@ -69,6 +75,7 @@ export function AcpAgentControl({
   useAccess,
   t,
   remote,
+  accountPlan,
   streamFactory,
   useRouteOwnership,
   useNativePermissionSeat,
@@ -137,7 +144,9 @@ export function AcpAgentControl({
       },
       () => {
         if (current !== epoch.current) return
-        setSnapshot((value) => (value === null ? null : { ...value, editable: false, freshness: 'stale' }))
+        setSnapshot((value) =>
+          value === null ? null : { ...value, editable: false, modeWritable: false, freshness: 'stale' },
+        )
         setError({ key: 'agentControlUnavailable' })
         setReadFailed(true)
       },
@@ -160,6 +169,29 @@ export function AcpAgentControl({
   )
     return null
   if (snapshot === null) {
+    if (accountPlan)
+      return h(AgentSessionMenu, {
+        groups: [],
+        actions: [
+          accountPlan.action,
+          ...(error || intent
+            ? [
+                {
+                  id: 'retry-session',
+                  label: t('agentControlRetry'),
+                  run: () => setRetry((value) => value + 1),
+                },
+              ]
+            : []),
+        ],
+        label: t('agentControlTitle'),
+        triggerProps: accountPlan.triggerProps,
+        footer: error ? [{ type: 'label', id: 'error', text: localizedDiagnostic(t, error.key, error.detail) }] : [],
+        t,
+        open,
+        onOpenChange: setOpen,
+        onSelect: () => {},
+      })
     if (error === null && !intent) return null
     return h(
       'button',
@@ -175,6 +207,7 @@ export function AcpAgentControl({
   // The native running projection also locks the small interval before ACP prompt begins.
   const visibleSnapshot = {
     ...snapshot,
+    modeWritable: snapshot.modeWritable === true && !running && optionWriteAllowed,
     editable:
       snapshot.editable &&
       !running &&
@@ -188,7 +221,26 @@ export function AcpAgentControl({
     ? (primary.choices.find((choice) => choice.current)?.label ?? primary.name)
     : agentControlLabel(snapshot, t)
   const footer = [...agentControlFooter(snapshot, t)]
-  if (groups.length === 0 && footer.length === 0 && error === null && !snapshot.preselected?.length && !intent)
+  if (snapshot.freshness === 'stale' && !snapshot.preselection && !running)
+    footer.push({
+      type: 'label',
+      id: 'connection-state',
+      text: t(
+        groups.some((group) => group.choices.some((choice) => !choice.disabled))
+          ? 'agentControlColdModes'
+          : 'agentControlColdReadOnly',
+      ),
+    })
+  if (snapshot.pendingModeId != null)
+    footer.push({ type: 'label', id: 'pending-mode', text: t('agentControlModePending') })
+  if (
+    groups.length === 0 &&
+    footer.length === 0 &&
+    error === null &&
+    !snapshot.preselected?.length &&
+    !intent &&
+    !accountPlan
+  )
     return null
   if (running || (!visibleSnapshot.editable && snapshot.freshness === 'live'))
     footer.push({ type: 'label', id: 'read-only', text: t(running ? 'agentControlRunning' : 'agentControlReadOnly') })
@@ -246,8 +298,9 @@ export function AcpAgentControl({
   }
   const select = (item: AgentControlChoice): void => {
     if (
-      !visibleSnapshot.editable ||
-      (snapshot.freshness !== 'live' && !snapshot.preselection) ||
+      item.disabled ||
+      (!visibleSnapshot.editable && !visibleSnapshot.modeWritable) ||
+      (snapshot.freshness !== 'live' && !snapshot.preselection && !visibleSnapshot.modeWritable) ||
       sessionAccessSource(sessionId, 'dshAcp/setAgentSessionOption')?.getSnapshot() !== true
     )
       return
@@ -256,7 +309,7 @@ export function AcpAgentControl({
       snapshot.preselection ? item.write : undefined,
     )
   }
-  const actions = []
+  const actions = accountPlan ? [accountPlan.action] : []
   if (dedicated && (snapshot.preselected?.length || intent) && !running && optionWriteAllowed && clearAllowed) {
     actions.push({
       id: 'agent-defaults',
@@ -288,6 +341,7 @@ export function AcpAgentControl({
     })
   }
   return h(AgentSessionMenu, {
+    triggerProps: accountPlan?.triggerProps,
     groups,
     primaryGroup: primary,
     replacesPermission: replacePermission,

@@ -13,6 +13,9 @@ const runtime = vi.hoisted(() => ({
   agentReadFailed: undefined as (() => void) | undefined,
   managed: false,
   withdrawn: false,
+  noSnapshot: false,
+  empty: false,
+  cold: false,
 }))
 
 // Run the component's actual handlers and effect cleanup around a held RPC.
@@ -56,12 +59,15 @@ vi.mock('react', () => ({
 const agentSnapshot = (sessionId: string): AcpAgentSessionSnapshotView => ({
   sessionId,
   profileId: 'codex',
-  freshness: 'live',
-  editable: true,
-  modes: [
-    { id: 'code', name: 'Code' },
-    { id: 'plan', name: 'Plan' },
-  ],
+  freshness: runtime.cold ? 'stale' : 'live',
+  editable: !runtime.cold,
+  modeWritable: runtime.cold,
+  modes: runtime.empty
+    ? []
+    : [
+        { id: 'code', name: 'Code' },
+        { id: 'plan', name: 'Plan' },
+      ],
   currentModeId: 'code',
   configOptions: runtime.managed
     ? [
@@ -105,16 +111,18 @@ vi.mock('../../../src/client/data/agent-session-stream.ts', () => ({
       runtime.agentReadFailed = failed
       const snapshot = agentSnapshot(sessionId)
       changed(
-        typeof target === 'string'
-          ? snapshot
-          : {
-              ...snapshot,
-              freshness: 'stale',
-              preselection: true,
-              preselectionRevision: 1,
-              preselected: [{ kind: 'mode', id: 'plan' }],
-              modes: runtime.withdrawn ? [] : snapshot.modes,
-            },
+        runtime.noSnapshot
+          ? null
+          : typeof target === 'string'
+            ? snapshot
+            : {
+                ...snapshot,
+                freshness: 'stale',
+                preselection: true,
+                preselectionRevision: 1,
+                preselected: [{ kind: 'mode', id: 'plan' }],
+                modes: runtime.withdrawn ? [] : snapshot.modes,
+              },
       )
     },
     dispose: async () => {
@@ -233,9 +241,70 @@ beforeEach(() => {
   runtime.agentReadFailed = undefined
   runtime.managed = false
   runtime.withdrawn = false
+  runtime.noSnapshot = false
+  runtime.empty = false
+  runtime.cold = false
 })
 afterEach(() => {
   for (const cleanup of runtime.cleanups.values()) cleanup()
+})
+
+it.each(['noSnapshot', 'empty'] as const)(
+  'keeps plan reachable with %s before session settings are available',
+  (state) => {
+    runtime[state] = true
+    const fixture = setup()
+    const run = vi.fn()
+    const menu = render({
+      ...fixture.props,
+      accountPlan: { action: { id: 'account-plan', label: 'Plan and quota', run }, triggerProps: undefined },
+    })
+    menu.props.actions.find((action) => action.id === 'account-plan')!.run(null)
+    expect(run).toHaveBeenCalledOnce()
+    expect(menu.props.disabled).not.toBe(true)
+  },
+)
+
+it('keeps account actions independent of running and session-option write permission', () => {
+  const fixture = setup()
+  fixture.revoke()
+  const run = vi.fn()
+  const menu = render({
+    ...fixture.props,
+    useSession: (select) => select({ running: true } as never),
+    accountPlan: { action: { id: 'account-plan', label: 'Plan and quota', run }, triggerProps: undefined },
+  })
+  expect(menu.props.groups.flatMap((group) => group.choices).every((choice) => choice.disabled)).toBe(true)
+  menu.props.actions.find((action) => action.id === 'account-plan')!.run(null)
+  expect(run).toHaveBeenCalledOnce()
+})
+
+it('allows a cold mode choice but locks it after a stream failure', async () => {
+  runtime.cold = true
+  const fixture = setup()
+  const menu = render(fixture.props)
+  expect(choice(menu).disabled).toBe(false)
+  menu.props.onSelect(choice(menu))
+  expect(fixture.remote.setAgentSessionOption).toHaveBeenCalledWith(
+    'session-source',
+    { kind: 'mode', id: 'plan' },
+    undefined,
+  )
+  fixture.resolve({ ok: true, value: agentSnapshot('session-source') })
+  await Promise.resolve()
+  runtime.agentReadFailed?.()
+  const failed = render(fixture.props)
+  expect(choice(failed).disabled).toBe(true)
+})
+
+it.each(['running', 'permission'] as const)('does not enable cold mode while %s is blocked', (blocked) => {
+  runtime.cold = true
+  const fixture = setup()
+  if (blocked === 'permission') fixture.revoke()
+  const menu = render({ ...fixture.props, useSession: (select) => select({ running: blocked === 'running' } as never) })
+  expect(choice(menu).disabled).toBe(true)
+  menu.props.onSelect(choice(menu))
+  expect(fixture.remote.setAgentSessionOption).not.toHaveBeenCalled()
 })
 
 it('keeps mode available without a second model selector on old conversations', () => {

@@ -2,7 +2,7 @@ import type { ViewerPageTarget } from '@deepseek-ai/dsh-experimental-liveshare-p
 import type { AcpAgentSessionSnapshotView, AcpAgentSessionOptionWrite } from '../data/acp-remote.ts'
 import type { AcpLocaleKey } from './locales.ts'
 import { isAcpModelOrReasoningOption, normalizeAcpConfigOptionKey } from '../../contract/config-options.ts'
-import { teamModeLabel } from '../../contract/session-modes.ts'
+import { teamModeChoices, teamModeLabel } from '../../contract/session-modes.ts'
 import { disambiguateModelLabels } from '../../contract/model-labels.ts'
 
 export function firstTurnIntentKey(sessionId: string, provider: string, base = globalThis.document?.baseURI): string {
@@ -82,6 +82,15 @@ export function lastSuccessfulModelChoice(snapshot: AcpAgentSessionSnapshotView)
 export function agentControlMenuGroups(snapshot: AcpAgentSessionSnapshotView, t: Translate): AgentControlGroup[] {
   const groups: AgentControlGroup[] = []
   const disabled = !snapshot.editable || (snapshot.freshness !== 'live' && snapshot.preselection !== true)
+  const deferredModes = snapshot.modeWritable === true ? teamModeChoices(snapshot) : []
+  const disabledFor = (write: AcpAgentSessionOptionWrite) =>
+    disabled &&
+    !deferredModes.some(
+      ({ write: offered }) =>
+        offered.kind === write.kind &&
+        offered.id === write.id &&
+        (offered.kind !== 'config' || (write.kind === 'config' && offered.value === write.value)),
+    )
   // configOptions is canonical; legacy modes are only a fallback.
   if (!(snapshot.configOptions ?? []).some(isModeConfigOption) && (snapshot.modes?.length ?? 0) > 0) {
     groups.push({
@@ -95,7 +104,7 @@ export function agentControlMenuGroups(snapshot: AcpAgentSessionSnapshotView, t:
         ...(mode.description == null ? {} : { description: mode.description }),
         current: mode.id === (snapshot.pendingModeId ?? snapshot.currentModeId),
         write: { kind: 'mode', id: mode.id },
-        disabled,
+        disabled: disabledFor({ kind: 'mode', id: mode.id }),
       })),
     })
   }
@@ -120,7 +129,7 @@ export function agentControlMenuGroups(snapshot: AcpAgentSessionSnapshotView, t:
                 value.value ===
                 (isModeConfigOption(option) ? (snapshot.pendingModeId ?? option.currentValue) : option.currentValue),
               write: { kind: 'config' as const, id: option.id, value: value.value },
-              disabled,
+              disabled: disabledFor({ kind: 'config', id: option.id, value: value.value }),
             })),
           )
     groups.push({
@@ -136,7 +145,8 @@ export function agentControlMenuGroups(snapshot: AcpAgentSessionSnapshotView, t:
 }
 
 export function agentControlLabel(snapshot: AcpAgentSessionSnapshotView, t: Translate): string {
-  return `${t('agentControlTitle')} · ${teamModeLabel(snapshot, t('agentControlDefault'))}`
+  const primary = primaryAgentControlGroup(agentControlMenuGroups(snapshot, t))
+  return primary?.current ?? teamModeLabel(snapshot, t('agentControlDefault'))
 }
 
 /** Compact ACP token counts without falling back to an unqualified raw count. */

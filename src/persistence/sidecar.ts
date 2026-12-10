@@ -561,6 +561,14 @@ export interface AcpSidecar {
     filter?: AcpActivityFilter,
     throughRevision?: number,
   ): Promise<readonly AcpActivityRecord[]>
+  /** Latest rows in one visible conversation window, without replaying superseded revisions. */
+  activityCurrentPage(
+    sessionId: SessionId,
+    afterActivitySeq: number,
+    limit: number,
+    filter: AcpActivityFilter,
+    throughRevision: number,
+  ): Promise<readonly AcpActivityRecord[]>
   /** Current durable activity head. */
   activityHead(sessionId: SessionId, filter?: AcpActivityFilter): Promise<number>
   /**
@@ -2206,6 +2214,45 @@ class SidecarStore implements AcpSidecar {
             ? ((this.stmtActivityPage?.all(sessionId, afterSeq, Math.min(limit, 200)) ??
                 []) as unknown as ActivityRow[])
             : this.activityPageRows(db, sessionId, afterSeq, Math.min(limit, 200), filter)
+      return Promise.resolve(rows.map(rowToActivity).filter((row): row is AcpActivityRecord => row !== undefined))
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)))
+    }
+  }
+
+  activityCurrentPage(
+    sessionId: SessionId,
+    afterActivitySeq: number,
+    limit: number,
+    filter: AcpActivityFilter,
+    throughRevision: number,
+  ): Promise<readonly AcpActivityRecord[]> {
+    assertSafeSessionId(sessionId)
+    validateActivityFilter(filter)
+    if (
+      !Number.isSafeInteger(afterActivitySeq) ||
+      afterActivitySeq < 0 ||
+      !Number.isSafeInteger(throughRevision) ||
+      throughRevision < 0 ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > 201
+    )
+      return Promise.reject(new TypeError('dsh-acp activity window cursor or limit is invalid'))
+    try {
+      const db = this.openIfExists()
+      if (db === undefined) return Promise.resolve([])
+      const { where, params } = activityFilterSql(sessionId, filter)
+      const rows = db
+        .prepare(
+          `SELECT activity.* FROM activity_journal AS activity
+         INNER JOIN (
+           SELECT MAX(revision_seq) AS revision_seq FROM activity_journal
+           WHERE ${where} AND revision_seq <= ? GROUP BY activity_id
+         ) AS latest ON activity.dsh_session_id = ? AND activity.revision_seq = latest.revision_seq
+         WHERE activity.activity_seq > ? ORDER BY activity.activity_seq ASC LIMIT ?`,
+        )
+        .all(...params, throughRevision, sessionId, afterActivitySeq, limit) as unknown as ActivityRow[]
       return Promise.resolve(rows.map(rowToActivity).filter((row): row is AcpActivityRecord => row !== undefined))
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error(errorMessage(error)))

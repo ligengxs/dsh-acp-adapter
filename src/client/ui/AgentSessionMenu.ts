@@ -1,5 +1,5 @@
 import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { ButtonHTMLAttributes, ReactNode } from 'react'
+import type { ButtonHTMLAttributes, ReactNode, Ref } from 'react'
 import {
   IconChevronDownOutlineMedium,
   IconChevronRightOutlineMedium,
@@ -16,6 +16,11 @@ type Props = {
   readonly groups: readonly AgentControlGroup[]
   readonly footer?: readonly MenuEntry[]
   readonly label: string
+  readonly triggerProps?:
+    | (Pick<ButtonHTMLAttributes<HTMLButtonElement>, 'className' | 'style'> & {
+        ref: Ref<HTMLButtonElement>
+      })
+    | undefined
   readonly primaryGroup?: AgentControlGroup | undefined
   readonly replacesPermission?: boolean
   readonly pendingIntent?: boolean
@@ -37,6 +42,7 @@ export function AgentSessionMenu({
   groups,
   footer,
   label,
+  triggerProps,
   primaryGroup,
   replacesPermission,
   pendingIntent,
@@ -126,6 +132,7 @@ export function AgentSessionMenu({
     'span',
     {
       ref: anchor,
+      'data-dsh-acp-agent-control': true,
       className: css.menuAnchor,
       'data-acp-permission-replacement': replacesPermission || undefined,
       'data-acp-intent-pending': pendingIntent || undefined,
@@ -167,12 +174,15 @@ export function AgentSessionMenu({
         portal: true,
         side: 'top',
         disabled: open,
-        children: h<ButtonHTMLAttributes<HTMLButtonElement>>(
+        children: h<ButtonHTMLAttributes<HTMLButtonElement> & { ref?: Ref<HTMLButtonElement> | undefined }>(
           'button',
           {
             type: 'button',
-            className: css.trigger,
+            ref: triggerProps?.ref,
+            style: triggerProps?.style,
+            className: [css.trigger, triggerProps?.className].filter(Boolean).join(' '),
             disabled,
+            'aria-label': label === t('agentControlTitle') ? label : `${t('agentControlTitle')} · ${label}`,
             'aria-haspopup': 'menu',
             'aria-expanded': open,
             onClick: () => {

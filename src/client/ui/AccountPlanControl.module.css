@@ -1,8 +1,6 @@
 .anchor {
-  display: inline-flex;
-  min-width: 0;
+  anchor-name: var(--acp-plan-anchor);
 }
-.trigger,
 .close {
   display: inline-flex;
   align-items: center;
@@ -18,20 +16,10 @@
   font-weight: 500;
   cursor: pointer;
 }
-.trigger {
-  anchor-name: var(--acp-plan-anchor);
-}
-.trigger[aria-expanded='true'],
-.trigger:active {
-  background: var(--dsw-alias-interactive-bg-active);
-  color: var(--dsw-alias-label-primary);
-}
-.trigger:focus-visible,
 .close:focus-visible {
   outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
 }
 @media (hover: hover) {
-  .trigger:hover:not([aria-expanded='true']),
   .close:hover {
     background: var(--dsw-alias-interactive-bg-hover);
   }

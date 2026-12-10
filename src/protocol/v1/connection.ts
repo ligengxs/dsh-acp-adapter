@@ -1,4 +1,6 @@
 import { hasModelSpecificConfiguration } from '../../agents/compatibility.ts'
+import { codexMessageForkMeta } from '../../agents/codex.ts'
+import type { AcpHistoryForkPoint } from '../../contract/fork-point.ts'
 /**
  * ACP 协议连接（自 acp-client.ts 切出的协议半；进程半——spawn、stdio 泵、
  * stderr 环、拆除梯子、托管范围清理——见 src/runtime/process/agent-process.ts）：
@@ -198,7 +200,21 @@ function parseSessionNotification(value: unknown): AcpSessionNotification {
     throw new TypeError('ACP session/update notification is malformed')
   }
   const update = value.update
-  if (update.sessionUpdate === 'subagent_spawned') {
+  if (update.sessionUpdate === 'cursor_update') {
+    const id = (value: unknown): boolean => typeof value === 'string' && value.length > 0 && value.length <= 4096
+    const capabilities = update.capabilities
+    const anchor = update.anchor
+    if (
+      !id(update.cursorId) ||
+      (capabilities != null && (!record(capabilities) || (capabilities.fork != null && !record(capabilities.fork)))) ||
+      (anchor != null &&
+        (!record(anchor) ||
+          !id(anchor.type) ||
+          !id(anchor.position) ||
+          ['messageId', 'toolCallId', 'compactionId'].some((key) => anchor[key] !== undefined && !id(anchor[key]))))
+    )
+      throw new TypeError('ACP cursor_update notification is malformed')
+  } else if (update.sessionUpdate === 'subagent_spawned') {
     if (
       typeof update.subagentSessionId !== 'string' ||
       typeof update.name !== 'string' ||
@@ -216,6 +232,12 @@ function parseSessionNotification(value: unknown): AcpSessionNotification {
     }
   }
   return value as AcpSessionNotification
+}
+
+type InitializeWithCursors = Omit<acp.InitializeRequest, 'clientCapabilities'> & {
+  clientCapabilities: Omit<acp.ClientCapabilities, 'session'> & {
+    session?: NonNullable<acp.ClientCapabilities['session']> & { cursors: Record<string, never> }
+  }
 }
 
 interface SdkHandlerView {
@@ -273,19 +295,20 @@ function registerOrderedQwenNotifications(
 }
 
 /** SDK 1.5.1 installs a closed-union session router before public app
- * handlers. Preempt only the two negotiated Claude draft variants; every
- * standard ACP update continues through the SDK's own generated validator.
+ * handlers. Preempt validated cursor updates and negotiated Claude draft
+ * variants; standard ACP updates retain the SDK's generated validator.
  * The dependency is exact-pinned and the structural contract is covered by a
  * subprocess protocol test so SDK drift fails during CI instead of silently
  * losing child sessions. */
-function prependDraftSubagentHandler(
+function prependDraftSessionHandler(
   app: acp.ClientApp,
   deliver: (notification: AcpSessionNotification) => void,
+  enableClaude: boolean,
 ): boolean {
   const internals = app as unknown as { readonly builder?: { readonly handlers?: SdkHandlerView[] } }
   const handlers = internals.builder?.handlers
   // This is a private SDK seam.  A missing seam must not make a standard ACP
-  // connection unusable; it only disables the optional Claude draft surface.
+  // connection unusable; it disables the optional cursor and Claude draft surfaces.
   if (!Array.isArray(handlers)) return false
   handlers.unshift({
     handleMessage(message: unknown): unknown {
@@ -295,15 +318,17 @@ function prependDraftSubagentHandler(
         message.method !== 'session/update' ||
         !record(message.params) ||
         !record(message.params.update) ||
-        (message.params.update.sessionUpdate !== 'subagent_spawned' &&
-          message.params.update.sessionUpdate !== 'subagent_state_update')
+        (message.params.update.sessionUpdate !== 'cursor_update' &&
+          (!enableClaude ||
+            (message.params.update.sessionUpdate !== 'subagent_spawned' &&
+              message.params.update.sessionUpdate !== 'subagent_state_update')))
       ) {
         return { handled: false, message }
       }
       deliver(parseSessionNotification(message.params))
       return { handled: true }
     },
-    describe: () => 'dsh-acp-claude-native-subagent-router',
+    describe: () => 'dsh-acp-draft-session-router',
   })
   return true
 }
@@ -534,6 +559,7 @@ export class AcpClientConnection {
   private readonly fileSystemHandlers: AcpConnectionOptions['fileSystemHandlers']
   private readonly terminalHandlers: AcpConnectionOptions['terminalHandlers']
   private readonly enableClaudeDraftSubagents: boolean
+  private enableSessionCursors = false
   private readonly onCapabilityDegraded: AcpConnectionOptions['onCapabilityDegraded']
   private readonly onQwenTurnStart: AcpConnectionOptions['onQwenTurnStart']
   private readonly onQwenTurnEnd: AcpConnectionOptions['onQwenTurnEnd']
@@ -875,7 +901,7 @@ export class AcpClientConnection {
    */
   async forkSession(
     sessionId: string,
-    params: { cwd?: string; mcpServers?: readonly acp.McpServer[] } = {},
+    params: { cwd?: string; mcpServers?: readonly acp.McpServer[]; historyForkPoint?: AcpHistoryForkPoint } = {},
     options: AcpRpcOptions = {},
   ): Promise<acp.ForkSessionResponse> {
     const response = await this.rpc<acp.ForkSessionResponse>(
@@ -885,6 +911,10 @@ export class AcpClientConnection {
           sessionId,
           cwd: params.cwd ?? this.spec.cwd,
           mcpServers: [...(params.mcpServers ?? [])],
+          ...(params.historyForkPoint?.kind === 'cursor' ? { cursorId: params.historyForkPoint.cursorId } : {}),
+          ...(params.historyForkPoint?.kind === 'codex-message'
+            ? { _meta: codexMessageForkMeta(params.historyForkPoint.messageId) }
+            : {}),
         } satisfies acp.ForkSessionRequest
         // SDK 1.5.1 still declares unstable_forkSession, but the ESM runtime
         // ClientContext returned by client().connect() does not install it.
@@ -1239,7 +1269,7 @@ export class AcpClientConnection {
       const response = await this.raceBudget(
         'initialize',
         Promise.race([
-          this.conn.agent.request('initialize', {
+          this.conn.agent.request<acp.InitializeResponse, InitializeWithCursors>('initialize', {
             protocolVersion: acp.PROTOCOL_VERSION,
             clientCapabilities: {
               // The provider composition implements only ACP form elicitation.
@@ -1247,6 +1277,7 @@ export class AcpClientConnection {
               ...(this.onElicitationRequest === undefined ? {} : { elicitation: { form: {} } }),
               ...(this.fileSystemHandlers === undefined ? {} : { fs: { readTextFile: true, writeTextFile: true } }),
               ...(this.terminalHandlers === undefined ? {} : { terminal: true }),
+              ...(this.enableSessionCursors ? { session: { cursors: {} } } : {}),
               // The released SDK does not yet type the draft canonical
               // `subagents` field. Claude Agent ACP documents this AIR
               // extension as the interoperable capability signal meanwhile.
@@ -1295,12 +1326,14 @@ export class AcpClientConnection {
 
   private buildClientApp(): acp.ClientApp {
     const app = acp.client()
-    if (
-      this.enableClaudeDraftSubagents &&
-      !prependDraftSubagentHandler(app, (notification) => {
+    this.enableSessionCursors = prependDraftSessionHandler(
+      app,
+      (notification) => {
         this.deliverSessionNotification(notification)
-      })
-    ) {
+      },
+      this.enableClaudeDraftSubagents,
+    )
+    if (this.enableClaudeDraftSubagents && !this.enableSessionCursors) {
       this.onCapabilityDegraded?.(
         'Claude draft subagent notifications are unavailable with this ACP SDK; continuing with standard ACP capabilities',
       )
