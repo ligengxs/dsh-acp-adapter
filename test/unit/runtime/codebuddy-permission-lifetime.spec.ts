@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest'
+import { expect, it } from 'vitest'
 import type { AcpPermissionQuestionService } from '../../../src/domain/policy/elicitation.ts'
 import {
   createAcpNativePermissionHandler,
@@ -36,9 +36,12 @@ it.each(['cancel', 'disconnect'])(
     const { seam } = await sharedTestSubprocess()
     const handles: AcpSubprocessHandle[] = []
     const cards: { respond: (choice: string) => void }[] = []
+    const cardReady = [Promise.withResolvers<void>(), Promise.withResolvers<void>()]
+    const firstDecision = Promise.withResolvers<void>()
     const ask: AcpPermissionQuestionService['ask'] = ({ questions }) =>
       new Promise((resolve) => {
         cards.push({ respond: (choice) => resolve({ answers: [{ id: questions[0]!.id, selected: [choice] }] }) })
+        cardReady[cards.length - 1]?.resolve()
       })
     const records: AcpPermissionAuditRecord[] = []
     const owner = {}
@@ -49,6 +52,7 @@ it.each(['cancel', 'disconnect'])(
       audit: {
         append: async (r) => {
           records.push(r)
+          if (r.data.phase === 'decided') firstDecision.resolve()
         },
       },
     })
@@ -71,8 +75,9 @@ it.each(['cancel', 'disconnect'])(
       cancelGraceMs: 200,
     })
     const wire: string[] = []
-    const start = (signal?: AbortSignal) =>
-      runtime.prompt(
+    const turns: Promise<unknown>[] = []
+    const start = (signal?: AbortSignal) => {
+      const turn = runtime.prompt(
         [{ type: 'text', text: 'Write a note' }],
         ({ update }) => {
           if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text')
@@ -80,17 +85,33 @@ it.each(['cancel', 'disconnect'])(
         },
         signal,
       )
+      void turn.catch(() => undefined)
+      turns.push(turn)
+      return turn
+    }
     try {
       const cancel = new AbortController()
       const first = start(cancel.signal).catch(() => {})
-      await vi.waitFor(() => expect(cards).toHaveLength(1))
+      await Promise.race([
+        cardReady[0]!.promise,
+        first.then(() => {
+          throw new Error('first prompt ended before asking')
+        }),
+      ])
+      expect(cards).toHaveLength(1)
       if (change === 'cancel') cancel.abort()
       else handles[0]!.terminate()
       await first
       await runtime.close()
       const second = start()
       void second.catch(() => {})
-      await vi.waitFor(() => expect(cards).toHaveLength(2))
+      await Promise.race([
+        cardReady[1]!.promise,
+        second.then(() => {
+          throw new Error('second prompt ended before asking')
+        }),
+      ])
+      expect(cards).toHaveLength(2)
       const requests = records.flatMap((r) => (r.data.phase === 'asked' ? [r.data] : []))
       expect(requests.map((r) => [r.agentSessionId, r.toolCall.toolCallId])).toEqual([
         ['same-session', 'same-write'],
@@ -99,9 +120,8 @@ it.each(['cancel', 'disconnect'])(
       const ids = requests.map((r) => r.requestId)
       expect(new Set(ids).size).toBe(2)
       cards[0]!.respond('Allow once')
-      await vi.waitFor(() =>
-        expect(records.some((r) => r.data.phase === 'decided' && r.data.requestId === ids[0])).toBe(true),
-      )
+      await firstDecision.promise
+      expect(records.some((r) => r.data.phase === 'decided' && r.data.requestId === ids[0])).toBe(true)
       expect(records.filter((r) => r.data.phase === 'decided').map((r) => r.data)).toMatchObject([
         { requestId: ids[0], outcome: 'cancelled' },
       ])
@@ -115,6 +135,7 @@ it.each(['cancel', 'disconnect'])(
     } finally {
       for (const c of cards) c.respond('Reject')
       await runtime.close()
+      await Promise.allSettled(turns)
     }
   },
 )

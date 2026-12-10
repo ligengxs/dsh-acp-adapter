@@ -202,6 +202,7 @@ export function activitiesForNotification(
       },
     ]
   if (
+    type === 'cursor_update' ||
     type === 'agent_message_chunk' ||
     type === 'agent_thought_chunk' ||
     type === 'user_message_chunk' ||

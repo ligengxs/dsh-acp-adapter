@@ -1,5 +1,5 @@
 import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { FocusEvent, ReactNode } from 'react'
+import type { ButtonHTMLAttributes, FocusEvent, ReactNode, Ref } from 'react'
 import {
   IconChevronDownOutlineMedium,
   IconChevronRightOutlineMedium,
@@ -17,6 +17,11 @@ type Props = {
   readonly groups: readonly AgentControlGroup[]
   readonly footer?: readonly MenuEntry[]
   readonly label: string
+  readonly triggerProps?:
+    | (Pick<ButtonHTMLAttributes<HTMLButtonElement>, 'className' | 'style'> & {
+        ref: Ref<HTMLButtonElement>
+      })
+    | undefined
   readonly primaryGroup?: AgentControlGroup | undefined
   readonly expanded?: boolean
   readonly inlineSetting?: string
@@ -39,6 +44,7 @@ export function AgentSessionMenu({
   groups,
   footer,
   label,
+  triggerProps,
   primaryGroup,
   expanded,
   inlineSetting,
@@ -163,6 +169,7 @@ export function AgentSessionMenu({
   return h(
     'span',
     {
+      'data-dsh-acp-agent-control': true,
       className: css.menuAnchor,
       onFocus: inlineSetting
         ? (event: FocusEvent) => {
@@ -211,13 +218,24 @@ export function AgentSessionMenu({
         children: h(
           'button',
           {
-            ref: anchor,
+            ref: (node: HTMLButtonElement | null) => {
+              anchor.current = node
+              const forwarded = triggerProps?.ref
+              if (typeof forwarded === 'function') forwarded(node)
+              else if (forwarded) forwarded.current = node
+            },
             type: 'button',
             'data-acp-agent-menu-trigger': inlineSetting === undefined ? '' : undefined,
             'data-acp-expanded-setting': inlineSetting,
-            'aria-label': inlineSetting && primaryGroup ? primaryGroup.name + ' · ' + label : undefined,
-            className: css.trigger,
+            style: triggerProps?.style,
+            className: [css.trigger, triggerProps?.className].filter(Boolean).join(' '),
             disabled,
+            'aria-label':
+              inlineSetting && primaryGroup
+                ? primaryGroup.name + ' · ' + label
+                : label === t('agentControlTitle')
+                  ? label
+                  : `${t('agentControlTitle')} · ${label}`,
             'aria-haspopup': 'menu',
             'aria-expanded': open,
             onClick: () => {

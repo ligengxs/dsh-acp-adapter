@@ -532,6 +532,7 @@ describe('AcpSessionRuntime prompt-scoped permission snapshots', () => {
     let pending = true
     let releaseDrain!: () => void
     const drain = new Promise<void>((resolve) => (releaseDrain = resolve))
+    const draining = Promise.withResolvers<void>()
     let beginPromptCount = 0
     const lease: AcpMcpLease = {
       signal: new AbortController().signal,
@@ -540,7 +541,10 @@ describe('AcpSessionRuntime prompt-scoped permission snapshots', () => {
         beginPromptCount++
       },
       endPrompt() {},
-      drainPrompt: () => drain,
+      drainPrompt: () => {
+        draining.resolve()
+        return drain
+      },
       hasPendingCalls: () => pending,
       waitForCallsSettled: () => drain,
       async close() {},
@@ -555,14 +559,24 @@ describe('AcpSessionRuntime prompt-scoped permission snapshots', () => {
     )
 
     const firstPrompt = runtime.prompt(PROMPT, () => undefined)
-    await vi.waitFor(() => expect(runtime.hostSettlementPending).toBe(true))
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    expect(runtime.isBusy).toBe(true)
-    await expect(runtime.prompt(PROMPT, () => undefined)).rejects.toThrow('ACP_PROMPT_ALREADY_ACTIVE')
-    expect(beginPromptCount).toBe(1)
-
-    pending = false
-    releaseDrain()
+    void firstPrompt.catch(() => undefined)
+    try {
+      await Promise.race([
+        draining.promise,
+        firstPrompt.then(() => {
+          throw new Error('prompt settled before entering its drain')
+        }),
+      ])
+      expect(runtime.hostSettlementPending).toBe(true)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(runtime.isBusy).toBe(true)
+      await expect(runtime.prompt(PROMPT, () => undefined)).rejects.toThrow('ACP_PROMPT_ALREADY_ACTIVE')
+      expect(beginPromptCount).toBe(1)
+    } finally {
+      pending = false
+      releaseDrain()
+      await firstPrompt
+    }
     await expect(firstPrompt).resolves.toMatchObject({ stopReason: 'end_turn' })
     expect(runtime.hostSettlementPending).toBe(false)
     await expect(runtime.prompt(PROMPT, () => undefined)).resolves.toMatchObject({ stopReason: 'end_turn' })

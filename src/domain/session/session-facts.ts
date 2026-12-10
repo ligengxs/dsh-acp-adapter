@@ -76,6 +76,8 @@ function withFirstTurnOptions(
   return { ...rest, preselectionRevision: seq + 1, ...(options && { firstTurnOptions: options }) }
 }
 
+const semanticEventTypes = ['user/message', 'assistant/message', 'tool/call', 'tool/result', 'request/header']
+
 /** One committed event; unrelated events retain identity and no transcript is cached. */
 export function applySessionFact(previous: SessionFacts, event: SessionEventLike): SessionFacts {
   let state = previous
@@ -119,7 +121,7 @@ export function applySessionFact(previous: SessionFacts, event: SessionEventLike
     state = {
       ...state,
       inheritedRemaining: state.inheritedRemaining - 1,
-      forkReplay: acpReplayPayloadOf(event) ?? state.forkReplay,
+      forkReplay: acpReplayPayloadOf(event) ?? (semanticEventTypes.includes(event.type) ? null : state.forkReplay),
     }
   if (previous.inheritedRemaining === 0 && !state.acpReplaySeen && acpReplayPayloadOf(event) !== undefined)
     state = { ...state, acpReplaySeen: true }
@@ -182,7 +184,7 @@ export function applySessionFact(previous: SessionFacts, event: SessionEventLike
       ),
     }
   }
-  if (['user/message', 'assistant/message', 'tool/call', 'tool/result', 'request/header'].includes(event.type)) {
+  if (semanticEventTypes.includes(event.type)) {
     if (!state.hasSemanticHistory)
       state = {
         ...state,

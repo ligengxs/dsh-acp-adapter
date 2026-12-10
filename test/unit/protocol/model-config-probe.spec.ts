@@ -185,7 +185,9 @@ describe('disposable model configuration discovery', () => {
     ['crash', 'PROBE_CRASH_MODEL'],
   ])('propagates a directory %s without continuing or leaving its process alive', async (kind, input) => {
     const h = await setup({ [input!]: 'model-1' })
-    await expect(AcpClientConnection.probe(h.spec, { ...h.options, timeoutMs: 500 })).rejects.toMatchObject({
+    await expect(
+      AcpClientConnection.probe(h.spec, { ...h.options, initializeTimeoutMs: h.options.timeoutMs, timeoutMs: 500 }),
+    ).rejects.toMatchObject({
       kind,
       probePhase: 'session',
     })
