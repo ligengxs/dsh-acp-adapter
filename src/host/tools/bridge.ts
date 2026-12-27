@@ -1573,7 +1573,7 @@ export async function createDshToolBridge(
       }
 
       const { rawInput, rawOutput, content, title } = normalizeAntigravityPresentation(
-        call.rawInput,
+        definition && identity.args ? identity.args : call.rawInput,
         call.rawOutput,
         call.content,
         name,
@@ -1636,7 +1636,9 @@ export async function createDshToolBridge(
           ? exactCodeBuddyDeferredArguments(call, serverName, 'apply_patch')
           : wireProfile === 'codex'
             ? exactCodexMcpArguments(call, serverName, 'apply_patch')
-            : undefined
+            : wireProfile === 'antigravity'
+              ? antigravityToolIdentity(call, serverName).args
+              : undefined
       const result = inspectDshPatch(ctx, agent, definitions.get('apply_patch'), wrapped ?? call.rawInput)
       if (result && 'ambiguous' in result) return result
       if (result && 'error' in result)

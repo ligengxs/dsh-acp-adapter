@@ -56,61 +56,88 @@ export function antigravityDirectTool(name: unknown, serverName: string): string
   return typeof name === 'string' && name.startsWith(prefix) ? name.slice(prefix.length) : undefined
 }
 
-function matchesToolInput(input: unknown, serverName: string, tool: string): boolean {
-  const data = plainToolRecord(input)
-  if (!data) return true
+function matchesIdentity(record: Record<string, unknown>, server: string, tool: string): boolean {
   return (
-    (!Object.hasOwn(data, 'server') || data.server === serverName) &&
-    (!Object.hasOwn(data, 'tool') || data.tool === tool) &&
-    (!Object.hasOwn(data, 'serverName') || data.serverName === serverName) &&
-    (!Object.hasOwn(data, 'toolName') || data.toolName === tool) &&
-    (!Object.hasOwn(data, 'ServerName') || data.ServerName === serverName) &&
-    (!Object.hasOwn(data, 'ToolName') || data.ToolName === tool)
+    ['server', 'serverName', 'ServerName'].every((key) => !Object.hasOwn(record, key) || record[key] === server) &&
+    ['tool', 'toolName', 'ToolName'].every((key) => !Object.hasOwn(record, key) || record[key] === tool)
   )
 }
 
-/** A direct call needs the exact name and Run title, or an independently valid MCP envelope. */
+/** Validate the wire envelope before the bridge looks up the advertised owner. */
 export function antigravityToolIdentity(
   call: ToolCallUpdate,
   serverName: string,
 ): {
   tool?: string
-  source?: 'antigravity-meta' | 'name'
+  source?: 'antigravity-meta' | 'antigravity-input' | 'antigravity-title' | 'name'
+  args?: Record<string, unknown>
 } {
   if (isAntigravityInteractionCall(call)) return {}
-  const metadata = plainToolRecord(call._meta)
+  const input = plainToolRecord(call.rawInput)
+  const metadata = call._meta === undefined ? {} : plainToolRecord(call._meta)
   const mcp = plainToolRecord(metadata?.mcp)
-  const hasMetadataIdentity =
-    metadata !== undefined &&
-    ['mcp', 'is_mcp_tool_call', 'server', 'serverName', 'tool', 'toolName'].some((key) => Object.hasOwn(metadata, key))
+  if (call.name == null && !input && !mcp && call.title?.startsWith('MCP Tool ')) return { source: 'antigravity-title' }
+  const lazy =
+    call.name === 'call_mcp_tool' ||
+    call.title?.startsWith('MCP Tool ') ||
+    (input && (Object.hasOwn(input, 'ServerName') || Object.hasOwn(input, 'ToolName')))
   const direct = antigravityDirectTool(call.name, serverName)
-  if (metadata === undefined || mcp === undefined) {
+  const tool = lazy ? input?.ToolName : mcp?.tool
+  const source = lazy ? 'antigravity-input' : 'antigravity-meta'
+  if (!lazy && !mcp) {
     if (
       direct &&
       call.title === `Run ${call.name}` &&
-      (call._meta === undefined ||
-        (metadata && Object.keys(metadata).every((key) => key === 'is_mcp_tool_call' && metadata[key] === true))) &&
-      matchesToolInput(call.rawInput, serverName, direct)
+      metadata &&
+      Object.keys(metadata).every((key) => key === 'is_mcp_tool_call' && metadata[key] === true) &&
+      (!input || matchesIdentity(input, serverName, direct))
     )
       return { tool: direct, source: 'name' }
-    return {
-      ...(call.name == null ? {} : { source: 'name' }),
-      ...(hasMetadataIdentity ? { source: 'antigravity-meta' } : {}),
-    }
+    if (
+      metadata &&
+      ['mcp', 'is_mcp_tool_call', 'server', 'serverName', 'tool', 'toolName'].some((key) =>
+        Object.hasOwn(metadata, key),
+      )
+    )
+      return { source: 'antigravity-meta' }
+    return call.name == null ? {} : { source: 'name' }
   }
-
-  const server = mcp.server
-  const tool = mcp.tool
-  if (typeof server !== 'string' || server.length === 0 || server !== serverName) return { source: 'antigravity-meta' }
-  if (typeof tool !== 'string' || tool.length === 0) return { source: 'antigravity-meta' }
-  const metaMatches = (record: Record<string, unknown>, key: string, expected: string): boolean =>
-    !Object.hasOwn(record, key) || record[key] === expected
-  const nameMatches =
-    call.name == null ||
-    call.name === tool ||
-    direct === tool ||
-    call.name === `mcp__${serverName}__${tool}` ||
-    call.name === `${serverName}_${tool}`
+  if (!metadata || typeof tool !== 'string' || !tool || tool.trim() !== tool || !serverName) return { source }
+  const args = lazy ? plainToolRecord(input?.Arguments) : undefined
+  if (lazy) {
+    // AGY uses kind=execute for this wrapper too. Only the exact transport
+    // fields identify it. Never reinterpret a command or a display label.
+    if (
+      !input ||
+      !['ServerName', 'ToolName', 'Arguments'].every((key) => Object.hasOwn(input, key)) ||
+      input.ServerName !== serverName ||
+      !args ||
+      Object.keys(input).length !== 3 ||
+      (call.name != null && call.name !== 'call_mcp_tool') ||
+      call.title !== `MCP Tool ${tool}` ||
+      (call.kind != null && call.kind !== 'execute' && call.kind !== 'other')
+    )
+      return { source }
+  } else {
+    if (
+      call.name != null &&
+      call.name !== tool &&
+      direct !== tool &&
+      qualifiedMcpTool(serverName, call.name) !== tool &&
+      call.name !== `${serverName}_${tool}`
+    )
+      return { source }
+    if (
+      call.title != null &&
+      (direct !== undefined ||
+        call.title.startsWith('Run mcp_') ||
+        call.title.startsWith(serverName + '_') ||
+        call.title.startsWith('dshteam_')) &&
+      antigravityTitledTool(call.title, serverName) !== tool
+    )
+      return { source }
+    if (input && !matchesIdentity(input, serverName, tool)) return { source }
+  }
   const claudeCode = plainToolRecord(metadata.claudeCode)
   const claudeIdentityValid =
     !Object.hasOwn(metadata, 'claudeCode') ||
@@ -123,28 +150,34 @@ export function antigravityToolIdentity(
     qualifiedMcpTool(serverName, metadata['cognition.ai/toolName']) === tool
 
   if (
-    !nameMatches ||
-    !matchesToolInput(call.rawInput, serverName, tool) ||
-    (call.title != null &&
-      (direct !== undefined || call.title.startsWith('Run mcp_') || call.title.startsWith(serverName + '_')) &&
-      antigravityTitledTool(call.title, serverName) !== tool) ||
-    Object.hasOwn(metadata, 'codebuddy.ai/toolName') ||
+    (Object.hasOwn(metadata, 'mcp') &&
+      (!mcp || mcp.server !== serverName || mcp.tool !== tool || !matchesIdentity(mcp, serverName, tool))) ||
+    ['codebuddy.ai/toolName', 'cognition.ai/permissionRule', 'cognition.ai/inferenceToolName'].some((key) =>
+      Object.hasOwn(metadata, key),
+    ) ||
     (Object.hasOwn(metadata, 'is_mcp_tool_call') && metadata.is_mcp_tool_call !== true) ||
-    !metaMatches(metadata, 'server', server) ||
-    !metaMatches(metadata, 'serverName', server) ||
-    !metaMatches(metadata, 'tool', tool) ||
-    !metaMatches(metadata, 'toolName', tool) ||
-    !metaMatches(mcp, 'serverName', server) ||
-    !metaMatches(mcp, 'toolName', tool) ||
+    !matchesIdentity(metadata, serverName, tool) ||
     !claudeIdentityValid ||
     !devinIdentityValid
   )
-    return { source: 'antigravity-meta' }
-  return { tool, source: 'antigravity-meta' }
+    return { source }
+  return { tool, source, ...(args && { args }) }
+}
+
+/** Keep the MCP owner for revocation even if native input contradicts it. */
+export function antigravityNativeInput(call: ToolCallUpdate): boolean {
+  const input = plainToolRecord(call.rawInput)
+  return (
+    input !== undefined &&
+    ['CommandLine', 'commandLine', 'command', 'AbsolutePath', 'TargetFile', 'TargetContent', 'CodeContent'].some(
+      (key) => Object.hasOwn(input, key),
+    )
+  )
 }
 
 /** An unqualified title may identify a presentation row, never a permission. */
 export function antigravityTitledTool(title: unknown, serverName: string): string | undefined {
+  if (typeof title === 'string' && title.startsWith('MCP Tool ')) return title.slice('MCP Tool '.length)
   if (typeof title === 'string' && title.startsWith('Run mcp_'))
     return antigravityDirectTool(title.slice(4), serverName)
   const prefix = `${serverName}_`

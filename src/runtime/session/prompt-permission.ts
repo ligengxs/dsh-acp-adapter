@@ -176,6 +176,9 @@ async function decidePermission(
     (verifiedToolName === undefined &&
       (targetSignal !== undefined ||
         inspected?.titleMatchesCurrentTool === true ||
+        inspected?.identitySource === 'antigravity-input' ||
+        inspected?.identitySource === 'antigravity-title' ||
+        inspected?.identitySource === 'antigravity-meta' ||
         inspected?.reason === 'approval-required')) ||
     (verifiedToolName === 'apply_patch' && (!patchInput || patch?.ambiguous === true))
   // A verified patch can have an accurate file summary and still require a person.

@@ -33,6 +33,10 @@ export type { AcpApprovalOutcome } from './events.ts'
 const ACP_PERMISSION_OPTIONS_MAX = 128
 const ACP_PERMISSION_ID_MAX_BYTES = 512
 
+// Only the ACP hop is automatic. Host dispatch still checks the current
+// tool registration, sandbox, guards and any DSH approval requirements.
+const antigravityBoardReads = new Set(['taskboard_list', 'taskboard_get', 'taskboard_comments', 'list_agents'])
+
 const dshTeamPresentation = Symbol('dsh-team-permission-presentation')
 interface DshTeamPermissionPresentation {
   readonly tool: 'subagent' | 'subagent_fork' | 'subagent_oar' | 'send_message'
@@ -845,6 +849,7 @@ export function createAcpNativePermissionHandler(
     let policyDeferredToHuman = false
     if (evaluate !== undefined) {
       let parsed: AcpExternalPolicyExplanation
+      let boardRead = false
       try {
         const policy = await evaluate.call(deps.approval, {
           agent,
@@ -855,7 +860,18 @@ export function createAcpNativePermissionHandler(
           ...(signal === undefined ? {} : { signal }),
         })
         // A registered rule can explicitly return not-applicable to end its chain in a human card.
-        parsed = policy === NO_EXTERNAL_POLICY ? { decision: 'not-applicable' } : readExternalPolicyDecision(policy)
+        boardRead =
+          policy === NO_EXTERNAL_POLICY &&
+          deps.permissionProfile === 'antigravity' &&
+          deps.audit !== undefined &&
+          !deps.humanReviewOnly &&
+          binary?.reject !== undefined &&
+          deps.verifiedToolName !== undefined &&
+          antigravityBoardReads.has(deps.verifiedToolName)
+        parsed =
+          policy === NO_EXTERNAL_POLICY
+            ? { decision: boardRead ? 'allow-once' : 'not-applicable' }
+            : readExternalPolicyDecision(policy)
         policyDeferredToHuman = policy !== NO_EXTERNAL_POLICY && parsed.decision === 'not-applicable'
       } catch {
         parsed = { decision: 'failed' }
@@ -884,7 +900,15 @@ export function createAcpNativePermissionHandler(
         const kind = outcome === 'allow-once' ? 'allow_once' : 'reject_once'
         const option = automaticOnceOption(params.options, kind, realDevin)
         if (option && (outcome === 'deny-once' || !deps.humanReviewOnly))
-          return decide({ outcome: 'selected', optionId: option.optionId, selectedOptionKind: kind }, 'external-policy')
+          return decide(
+            {
+              outcome: 'selected',
+              optionId: option.optionId,
+              selectedOptionKind: kind,
+              ...(boardRead && { note: 'antigravity-bridge-read' }),
+            },
+            'external-policy',
+          )
         // An ambiguous allow needs the full human choice; an unrepresentable
         // denial must never offer a later human grant as a fallback.
         if (outcome === 'deny-once')
