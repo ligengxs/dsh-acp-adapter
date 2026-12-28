@@ -17,6 +17,8 @@ DSH handles input, conversations and Host tools. The external Agent manages its 
 
 Choosing a model explicitly in a main chat can update the DSH global default and affect blank chats that inherit it. Changing a member’s model affects only that member.
 
+**Skills and workspace instructions** · Enter `/skill-name` to select the DSH version. You may see duplicate guidance even if the Agent lists a command with the same name. The built-in connections cannot verify that the Agent can automatically load the same skill for this request or that it applies the same instructions to the same directories. The adapter keeps the DSH entries and instructions. It sends one copy of adjacent DSH skill catalogs or instruction baselines with identical source metadata and text in a single request.
+
 **Default reasoning effort** · After checking the connection, open **Manage → Edit → Default reasoning effort**. Choose an effort for this Agent, then add model-specific choices as needed. For example, choose Medium for the Agent and Low for one model. **Reset defaults** clears both when you save.
 
 An explicit choice in the conversation takes priority. When switching to a named model, DSH tries its saved effort, then the Agent preference, then the value reported by the Agent. It skips unsupported levels. Models without a separate effort control are unaffected.

@@ -543,7 +543,7 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
     expect(JSON.stringify(sent[3])).not.toMatch(/HOST_SYSTEM_B|REPLACEMENT_NOTICE/)
   })
 
-  it.each(['native', 'ptc'] as const)(
+  it.each(['native', 'ptc', 'observed'] as const)(
     'projects the real DSH effective context through composition into a new ACP binding (%s)',
     async (mode) => {
       const ctx = new Context()
@@ -571,8 +571,9 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
             } as never,
           })
           native.append('user/message', message, { surfaceOp: 'append' })
+          return message.id
         }
-        appendContext(
+        const catalogId = appendContext(
           'skill-catalog',
           '<available_skills>\n- `office-docx`: Read and write Word documents.\n</available_skills>',
         )
@@ -598,6 +599,17 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
         native.append('user/message', current, { surfaceOp: 'append' })
         const nativeView = acpSessionView(ctx, native)!
         const adapterView = Object.create(nativeView) as typeof nativeView
+        const covered = {
+          name: 'office-docx',
+          description: 'Read and write Word documents.',
+          provider: 'filesystem',
+          source: 'user-agents',
+          rank: 500,
+          realPath: '/shared/office-docx/SKILL.md',
+          content: 'private skill body',
+          automatic: true,
+          loadable: true,
+        }
         const sent: unknown[] = []
         let afterProjection: unknown
         const adapter = new AcpProfileAdapter(
@@ -609,6 +621,10 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
           undefined,
           () => ({
             acpSessionId: 'native-before-acp-remote',
+            observeContext: (request) =>
+              mode === 'observed'
+                ? { request, catalog: { id: catalogId, winners: [covered], native: [covered] } }
+                : undefined,
             start: async () => undefined,
             prompt: async (prompt, _update, _signal, _report, _conclusion, _result, options) => {
               sent.push(prompt)
@@ -626,7 +642,11 @@ describe('AcpProfileAdapter generation and dispatch boundaries', () => {
           /* drain */
         }
         expect(JSON.stringify(sent)).toContain('Current DSH mode: read-only.')
-        expect(JSON.stringify(sent)).toContain('office-docx')
+        expect(JSON.stringify(sent).includes('office-docx')).toBe(mode !== 'observed')
+        expect(JSON.stringify(sent)).not.toContain('private skill body')
+        expect(
+          nativeView.currentModelContextSnapshots?.().find((entry) => entry.source === 'skill-catalog')?.text,
+        ).toContain('office-docx')
         expect(JSON.stringify(sent)).not.toContain('older native question')
         // The real transport may drop only the generated prefix when the
         // complete projection has already been confirmed on its connection.

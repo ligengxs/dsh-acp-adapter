@@ -13,6 +13,7 @@ export interface ModelContextMessageLike {
 export interface ModelContextSnapshot {
   readonly source: 'runtime-context' | 'skill-catalog'
   readonly id?: string
+  readonly entries?: readonly { readonly name: string; readonly description: string }[]
   readonly text: string
 }
 
@@ -42,7 +43,11 @@ export function currentModelContextSnapshots(
     if (kind === 'skill-catalog' && !skillEntryPointAvailable) continue
     const message = latest.get(kind)
     if (message === undefined || message.role !== 'user') continue
-    const source = message.source as { readonly form?: unknown; readonly entries?: unknown }
+    const source = message.source as {
+      readonly form?: unknown
+      readonly entries?: unknown
+      readonly incomplete?: unknown
+    }
     if (kind === 'skill-catalog') {
       if (source.form !== 'catalog' || !Array.isArray(source.entries)) continue
       if (
@@ -66,6 +71,13 @@ export function currentModelContextSnapshots(
     if (text.every((value): value is string => typeof value === 'string')) {
       result.push({
         source: kind,
+        ...(kind === 'skill-catalog' &&
+        source.incomplete === undefined &&
+        blocks.length === 1 &&
+        Array.isArray(source.entries) &&
+        source.entries.length > 0
+          ? { entries: source.entries as NonNullable<ModelContextSnapshot['entries']> }
+          : {}),
         ...(typeof message.id === 'string' ? { id: message.id } : {}),
         text: text.join('\n'),
       })

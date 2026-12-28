@@ -168,6 +168,7 @@ import type {
 import type { AcpSessionForkReason, AcpTerminalAuditData } from '../../domain/policy/events.ts'
 import { hostSystemPrompt } from '../../domain/session/host-system-prompt.ts'
 import { AcpPromptContentError, prepareAcpPrompt, skillRouteForTools } from '../../domain/session/prompt-content.ts'
+import type { ContextObserver } from '../../domain/session/context-coverage.ts'
 import { generatedContextBlock, type AcpPromptProjection } from '../../runtime/text-block-boundary.ts'
 import { createAcpFileSystemHandlers } from '../../runtime/client-capabilities/filesystem.ts'
 import { createAcpTerminalHandlers } from '../../runtime/client-capabilities/terminal.ts'
@@ -270,7 +271,7 @@ function finishReason(stopReason: string, locale?: string, codeBuddyResponse?: a
   return { kind: 'stop' }
 }
 
-export interface AcpProfileRuntime {
+export interface AcpProfileRuntime extends ContextObserver {
   /** Negotiate capabilities without creating session/new. */
   initialize?(signal?: AbortSignal): Promise<void>
   start(signal?: AbortSignal): Promise<void>
@@ -304,7 +305,6 @@ export interface AcpProfileRuntime {
   closeForReplacement?(): Promise<void>
   /** Retire a cancelled vendor process after its response and local settlement complete. */
   retireCancelledSession?(): Promise<void>
-  readonly acpSessionId?: string | undefined
   readonly nativeCommands?: AcpSessionRuntime['nativeCommands']
   readonly agentInfo?: acp.Implementation | null | undefined
   readonly approvalReviewConnection?: ApprovalReviewConnection | undefined
@@ -2031,6 +2031,8 @@ export class AcpProfileAdapter extends LlmAdapter {
             facts.soleRequestProvider === options.provider &&
             (await durableSidecar.readLatestBinding(sessionKey as never)) === undefined
           const promptOptions = {
+            observer: runtime,
+            cwd: runtimeCwd,
             ...(deliveredSystem === promptSystem ? {} : { system: promptSystem }),
             ...(modelContextSnapshots === undefined ? {} : { modelContextSnapshots }),
             ...(forceBlank || preparingHistory || undeliveredStart
@@ -3237,6 +3239,8 @@ export class AcpProfileAdapter extends LlmAdapter {
             const modelContextSnapshots = session?.currentModelContextSnapshots?.()
             nextSystem = hostSystemPrompt(nextOptions)
             nextPrompt = await prepareAcpPrompt(nextMessages, {
+              observer: runtime,
+              cwd: runtimeCwd,
               ...(promptSystem === nextSystem ? {} : { system: nextSystem }),
               ...(modelContextSnapshots === undefined ? {} : { modelContextSnapshots }),
               skillRoute: skillRouteForTools(nextOptions.tools),

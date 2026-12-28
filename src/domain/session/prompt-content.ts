@@ -5,6 +5,7 @@ import type { RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
 import { isAutoResumeMessage, isShareViewerMessage } from '../../contract/message-source.ts'
 import { currentModelContextSnapshots, type ModelContextSnapshot } from './model-context-snapshots.ts'
+import { projectContext, type ContextObserver } from './context-coverage.ts'
 import {
   generatedContextBlock,
   hostInstructionsLead,
@@ -153,6 +154,8 @@ export function validImageLimits(limits: ImageAttachmentLimits): boolean {
 }
 
 interface PromptContentOptions {
+  readonly observer?: ContextObserver
+  readonly cwd?: string
   /** ACP has no system role. Supply the host's current instructions as
    * explicitly labelled request context, including an empty replacement. */
   readonly system?: string
@@ -187,13 +190,18 @@ export async function prepareAcpPrompt(
   options: PromptContentOptions,
 ): Promise<{ content: acp.ContentBlock[]; projection?: AcpPromptProjection }> {
   const skillRoute = options.skillRoute ?? 'direct'
-  const snapshots = options.modelContextSnapshots ?? []
+  const current = options.modelContextSnapshots ?? []
   const skillCatalogAvailable =
-    options.skillCatalogAvailable ?? snapshots.some((snapshot) => snapshot.source === 'skill-catalog')
+    options.skillCatalogAvailable ?? current.some((snapshot) => snapshot.source === 'skill-catalog')
   const skillCatalogReferenced =
-    messages.some(isSkillCatalogMessage) || snapshots.some((snapshot) => snapshot.source === 'skill-catalog')
+    messages.some(isSkillCatalogMessage) || current.some((snapshot) => snapshot.source === 'skill-catalog')
   const canDeliverSkillCatalog = skillCatalogAvailable && skillRoute !== 'disabled'
-  const admittedMessages = messages.filter((message) => !isSkillCatalogMessage(message) || canDeliverSkillCatalog)
+  const { messages: admittedMessages, snapshots } = projectContext(
+    messages.filter((message) => !isSkillCatalogMessage(message) || canDeliverSkillCatalog),
+    current.filter((snapshot) => snapshot.source !== 'skill-catalog' || canDeliverSkillCatalog),
+    options.reboundAgentInstructions === undefined ? options.observer : undefined,
+    options.cwd,
+  )
   const images: { readonly ref: ImageAttachmentRef }[] = []
   for (const message of admittedMessages) {
     for (const block of message.content) {
@@ -318,7 +326,7 @@ export async function prepareAcpPrompt(
     if (history !== undefined) blocks.unshift({ type: 'text', text: generatedContextBlock(history) })
   }
   if (options.reboundAgentInstructions !== undefined) {
-    const instructions = reboundAgentInstructions(admittedMessages, options.reboundAgentInstructions)
+    const instructions = reboundAgentInstructions(messages, options.reboundAgentInstructions)
     const instructionBlocks: acp.ContentBlock[] = []
     for (const message of instructions) {
       instructionBlocks.push({ type: 'text', text: generatedContextSeparator })
