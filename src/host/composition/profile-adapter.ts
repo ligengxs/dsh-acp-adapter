@@ -73,6 +73,7 @@ import type { SubprocessSeamResolution } from '../../runtime/process/subprocess.
 import type { AcpLogFields } from '../../domain/observability/logging.ts'
 import {
   AcpForkPreDispatchError,
+  antigravityPreDispatchError,
   AcpForkHistoryUnverifiedError,
   AcpPromptNotDispatchedError,
   AcpSessionRefreshAbortedError,
@@ -206,6 +207,12 @@ import { AcpHostSettlementError } from '../../runtime/session/mcp-lease.ts'
 import { AcpSteeringRequestError, supportsFork } from '../../protocol/v1/connection.ts'
 import type { AcpSessionNotification } from '../../protocol/v1/types.ts'
 import type { AcpHistoryForkPoint } from '../../contract/fork-point.ts'
+import { isDeepStrictEqual } from 'node:util'
+import { antigravityCandidate, antigravityPeer, type AntigravityIdentity } from '../../agents/antigravity.ts'
+import { readAntigravityHistory } from '../../runtime/session/session-runtime.ts'
+import { replayPoint } from '../../domain/session/acp-replay-payload.ts'
+import { ForkGrants, requireForkState, type ForkAuthority, type PreparedFork } from './antigravity-fork-grants.ts'
+import { AntigravityProofError, resolveAntigravityCut } from './antigravity-legacy-fork.ts'
 import { ReplySegments } from './reply-segments.ts'
 import { AcpLocalSettlementError } from './local-settlement.ts'
 import type { AcpLocalSettlementStatus } from './local-settlement.ts'
@@ -219,9 +226,20 @@ function isExactForkCut(
   session: SessionLike | undefined,
   parentSessionId: string,
   parentBinding: AcpBindingData,
+  proof?: PreparedFork,
 ): boolean {
   if (session === undefined || session.facts.inheritedRemaining !== 0) return false
-  return forkReplayMatchesBinding(session.facts.forkReplay, parentSessionId, parentBinding)
+  const marker = session.facts.forkReplay
+  if (proof) {
+    return (
+      proof.current() &&
+      proof.source === parentSessionId &&
+      proof.at + 1 === session.inheritedEventCount &&
+      isDeepStrictEqual(proof.binding, parentBinding) &&
+      isDeepStrictEqual(marker, proof.cut.marker)
+    )
+  }
+  return forkReplayMatchesBinding(marker, parentSessionId, parentBinding)
 }
 
 function approvalFailureMessage(zh: boolean, failure: ApprovalFailure | undefined): string | undefined {
@@ -283,7 +301,11 @@ export interface AcpProfileRuntime extends ContextObserver {
   fork?(
     parentSessionId: string,
     signal?: AbortSignal,
-    expected?: { readonly agent?: AcpBindingData['agent']; readonly protocolVersion?: number },
+    expected?: {
+      readonly agent?: AcpBindingData['agent']
+      readonly protocolVersion?: number
+      readonly antigravity?: AntigravityIdentity
+    },
     beforeDispatch?: () => Promise<void>,
     validateBeforeDispatch?: () => void,
     historyForkPoint?: AcpHistoryForkPoint,
@@ -529,22 +551,136 @@ export class AcpProfileAdapter extends LlmAdapter {
     return { id: provider, name: `${this.readConfig()?.name ?? this.profileId} · ACP` }
   }
 
-  /** An idle bound connection can establish a missing capability without starting a process. */
-  liveReplyForkUnsupported(
+  readonly forkGrants = new ForkGrants()
+
+  async prepareAntigravity(
+    source: string,
+    at: number,
+    b: AcpBindingData,
+    owner: object,
+    seq: number,
+    readEvents: () => Promise<import('@deepseek-ai/dsh-session-query').SessionLogSnapshot['events']>,
+    authority: ForkAuthority,
+  ) {
+    const sidecar = this.sidecar,
+      profile = this.readConfig()
+    requireForkState(
+      sidecar &&
+        profile &&
+        this.matchesExecutionHost(b) &&
+        b.profileId === this.profileId &&
+        b.provider === 'acp-' + this.profileId &&
+        seq <= 100000,
+    )
+    const identity = {
+      descriptorId: b.launchFingerprint.descriptorId,
+      runtime: effectiveRuntimeOf(this.profileId, profile),
+      agent: b.agent,
+      protocolVersion: b.protocolVersion,
+    }
+    requireForkState(antigravityCandidate(identity))
+    const generation = this.models.generationOfSnapshot(snapshotProfile(profile))?.id
+    requireForkState(generation !== undefined)
+    const current = () => {
+      try {
+        authority.authorize()
+        const session = this.sessionOf(source),
+          cfg = this.readConfig()
+        if (
+          !session ||
+          !cfg ||
+          this.closing ||
+          this.settlementCloseController.signal.aborted ||
+          this.retiringRecoveryOwners.has(owner) ||
+          this.models.generationOfSnapshot(snapshotProfile(cfg))?.id !== generation ||
+          effectiveRuntimeOf(this.profileId, cfg) !== 'antigravity' ||
+          (session.identity ?? session) !== owner ||
+          session.seq !== seq ||
+          session.facts.turnOpen ||
+          this.canonicalCwd(session.workingDirectory) !== b.canonicalCwd ||
+          !acpLaunchFingerprintsCompatible(b.launchFingerprint, this.launchFingerprint(cfg)) ||
+          this.handoffs.has(source) ||
+          this.continuity.settlements.status(source) ||
+          this.recoveryStateFallback(source)
+        )
+          return false
+        const state = this.liveForkStatus(source, owner, b)
+        return state === false || state === 'cold'
+      } catch {
+        return false
+      }
+    }
+    const recheck = async () => {
+      requireForkState(current())
+      const id = source as never
+      const latest = await sidecar.readLatestBinding(id),
+        recovery = await sidecar.readRecoveryState(id)
+      requireForkState(
+        latest?.status === 'ok' &&
+          isDeepStrictEqual(latest.binding, b) &&
+          (!recovery || recovery.kind === 'healthy') &&
+          !(await sidecar.hasUncertainDispatch(id)) &&
+          current(),
+      )
+    }
+    const read = async (signal?: AbortSignal) => {
+      await recheck()
+      const events = await readEvents()
+      requireForkState(events.length === seq && current())
+      signal?.throwIfAborted()
+      const options = this.runtimeOptionsFor(
+        source,
+        profile,
+        b.canonicalCwd,
+        new HostTerminalOutcomes(source, this.profileId),
+      )
+      const turns = await readAntigravityHistory(
+        options,
+        identity,
+        b.agentSessionId,
+        signal
+          ? AbortSignal.any([signal, this.settlementCloseController.signal])
+          : this.settlementCloseController.signal,
+      )
+      const result = await resolveAntigravityCut(sidecar, source, b, events, at, turns).catch((error) => {
+        if (error instanceof AntigravityProofError)
+          throw new AcpForkPreDispatchError('ACP_FORK_POINT_UNSUPPORTED', error)
+        throw error
+      })
+      await recheck()
+      return result
+    }
+    const verifiedRead = (signal?: AbortSignal) =>
+      read(signal).catch((error) => {
+        throw antigravityPreDispatchError(error)
+      })
+    const cut = await verifiedRead()
+    const reload = async (signal?: AbortSignal) => {
+      if (!isDeepStrictEqual(cut, await verifiedRead(signal)))
+        throw new AcpForkPreDispatchError('ACP_FORK_POINT_UNSUPPORTED')
+      signal?.throwIfAborted()
+      return cut.prefix
+    }
+    return { source, at, owner, seq, binding: b, cut, authority, current, recheck, reload }
+  }
+
+  /** A negative capability is authoritative only on the exact idle transport. */
+  liveReplyForkUnsupported(sessionId: string, owner: object, binding: AcpBindingData, point?: AcpHistoryForkPoint) {
+    return this.liveForkStatus(sessionId, owner, binding, point) === true
+  }
+  liveForkStatus(
     sessionId: string,
     owner: object,
     binding: AcpBindingData,
     point?: AcpHistoryForkPoint,
-  ): boolean {
+  ): boolean | 'cold' | 'busy' {
     const profile = this.readConfig()
-    if (!profile || this.closing || this.retiringRecoveryOwners.has(owner)) return false
+    if (!profile || this.closing || this.retiringRecoveryOwners.has(owner)) return 'busy'
     const session = this.sessionOf(sessionId)
     const runtime = this.runtimes.get(`${sessionId}:${this.launchIdentity(profile)}`)
+    if (!session || (session.identity ?? session) !== owner || session.facts.turnOpen) return 'busy'
+    if (!runtime) return 'cold'
     if (
-      !session ||
-      (session.identity ?? session) !== owner ||
-      session.facts.turnOpen ||
-      !runtime ||
       this.runtimeOwners.get(runtime) !== owner ||
       runtime.isBusy ||
       runtime.hostSettlementPending ||
@@ -553,10 +689,11 @@ export class AcpProfileAdapter extends LlmAdapter {
       this.continuity.settlements.status(sessionId) ||
       this.recoveryStateFallback(sessionId)
     )
-      return false
+      return 'busy'
     const live = this.runtimeBindings.get(runtime)
     const capabilities = runtime.liveAgentCapabilities
-    return (
+    if (!live || !capabilities) return 'cold'
+    if (!(
       live !== undefined &&
       binding.profileId === this.profileId &&
       binding.provider === `acp-${this.profileId}` &&
@@ -565,9 +702,11 @@ export class AcpProfileAdapter extends LlmAdapter {
       runtime.acpSessionId === binding.agentSessionId &&
       runtime.protocolVersion === binding.protocolVersion &&
       runtime.agentInfo?.name === binding.agent.name &&
-      runtime.agentInfo?.version === binding.agent.version &&
-      capabilities !== undefined &&
-      (!supportsFork(capabilities) || (point !== undefined && runtime.isHistoryForkPointAvailable?.(point) === false))
+      runtime.agentInfo?.version === binding.agent.version
+    ))
+      return 'busy'
+    return (
+      !supportsFork(capabilities) || (point !== undefined && runtime.isHistoryForkPointAvailable?.(point) === false)
     )
   }
 
@@ -2460,6 +2599,7 @@ export class AcpProfileAdapter extends LlmAdapter {
           let forkParentAgentSessionId: string | undefined
           let forkParentBinding: AcpBindingData | undefined
           let forked = false
+          let inheritedPrefix: string | undefined
           const ordinaryFork =
             session?.header?.isSeeded && session.header.parentSession === undefined
               ? await self.sidecar.readNativeFork(sessionKey as never)
@@ -2496,13 +2636,18 @@ export class AcpProfileAdapter extends LlmAdapter {
               forkReason = 'parent-binding-mismatch'
             } else {
               const parentRecovery = await self.sidecar.readRecoveryState(parentSessionId as never)
-              if (parentRecovery !== undefined && parentRecovery.kind !== 'healthy') {
+              using proof = ordinaryFork ? self.forkGrants.take(ordinaryFork, parentBinding) : undefined
+              const uncertain = await durableSidecar.hasUncertainDispatch(parentSessionId as never)
+              if (proof && !proof.authorized()) forkReason = 'access-denied'
+              else if (parentRecovery !== undefined && parentRecovery.kind !== 'healthy') {
                 forkReason = 'parent-recovery-required'
               } else if (self.sessionOf(parentSessionId) === undefined) {
                 forkReason = 'parent-binding-unavailable'
               } else if (self.sessionOf(parentSessionId)?.facts.turnOpen === true) {
                 forkReason = 'parent-not-idle'
-              } else if (!isExactForkCut(session, parentSessionId, parentBinding)) {
+              } else if (uncertain) {
+                forkReason = 'parent-recovery-required'
+              } else if (!isExactForkCut(session, parentSessionId, parentBinding, proof)) {
                 forkReason = 'seed-not-latest-semantic-boundary'
               } else if (typeof runtime.fork !== 'function') {
                 forkReason = 'candidate-not-available'
@@ -2512,20 +2657,28 @@ export class AcpProfileAdapter extends LlmAdapter {
                 const parentSeq = parent.seq
                 // Head forks use the negotiated native operation. Private positions are needed only for earlier turns.
                 const replay = session?.facts.forkReplay
+                const stored = proof?.cut.point ?? replayPoint(replay)
                 const point =
-                  replay?.historyForkPoint?.kind === 'codex-message' &&
-                  replay.committedPromptOrdinal === parentBinding.committedPromptOrdinal
-                    ? undefined
-                    : replay?.historyForkPoint
+                  stored &&
+                  !(stored.kind !== 'cursor' && replay?.committedPromptOrdinal === parentBinding.committedPromptOrdinal)
+                    ? stored
+                    : undefined
                 let intentWritten = false
                 const assertParentUnchanged = (): void => {
                   const current = self.sessionOf(parentSessionId)
+                  if (proof && !proof.authorized()) throw new AcpForkPreDispatchError('ACP_FORK_ACCESS_DENIED')
                   if (
                     point !== undefined &&
+                    point.kind !== 'antigravity-message' &&
                     self.runtimeForSession(parentSessionId)?.isHistoryForkPointAvailable?.(point) === false
                   )
                     throw new AcpForkPreDispatchError('ACP_FORK_POINT_UNSUPPORTED')
                   if (
+                    (proof &&
+                      (!proof.current() ||
+                        proof.expires <= Date.now() ||
+                        proof.owner !== parentOwner ||
+                        proof.seq !== parentSeq)) ||
                     current === undefined ||
                     (current.identity ?? current) !== parentOwner ||
                     current.seq !== parentSeq ||
@@ -2539,18 +2692,41 @@ export class AcpProfileAdapter extends LlmAdapter {
                   await runtime.fork(
                     parentBinding.agentSessionId,
                     options.signal,
-                    { agent: parentBinding.agent, protocolVersion: parentBinding.protocolVersion },
+                    {
+                      agent: parentBinding.agent,
+                      protocolVersion: parentBinding.protocolVersion,
+                      ...(proof && {
+                        antigravity: {
+                          agent: parentBinding.agent,
+                          protocolVersion: parentBinding.protocolVersion,
+                          descriptorId: parentBinding.launchFingerprint.descriptorId,
+                          runtime: effectiveRuntimeOf(self.profileId, self.readConfig()),
+                        },
+                      }),
+                    },
                     async () => {
-                      const latest = await durableSidecar.readLatestBinding(parentSessionId as never)
-                      const recovery = await durableSidecar.readRecoveryState(parentSessionId as never)
-                      if (
-                        latest?.status !== 'ok' ||
-                        acpCanonicalHash16(latest.binding) !== acpCanonicalHash16(parentBinding) ||
-                        (recovery !== undefined && recovery.kind !== 'healthy') ||
-                        !isExactForkCut(session, parentSessionId, latest.binding)
-                      )
-                        throw new AcpForkPreDispatchError('ACP_FORK_PRECONDITION_FAILED')
-                      assertParentUnchanged()
+                      try {
+                        const latest = await durableSidecar.readLatestBinding(parentSessionId as never)
+                        const recovery = await durableSidecar.readRecoveryState(parentSessionId as never)
+                        if (
+                          latest?.status !== 'ok' ||
+                          acpCanonicalHash16(latest.binding) !== acpCanonicalHash16(parentBinding) ||
+                          (recovery !== undefined && recovery.kind !== 'healthy') ||
+                          (await durableSidecar.hasUncertainDispatch(parentSessionId as never))
+                        )
+                          throw new AcpForkPreDispatchError('ACP_FORK_PRECONDITION_FAILED')
+                        if (proof && !proof.authorized()) throw new AcpForkPreDispatchError('ACP_FORK_ACCESS_DENIED')
+                        if (!isExactForkCut(session, parentSessionId, latest.binding, proof))
+                          throw new AcpForkPreDispatchError('ACP_FORK_PRECONDITION_FAILED')
+                        assertParentUnchanged()
+                        if (options.signal?.aborted) throw new AcpForkPreDispatchError('ACP_FORK_PRECONDITION_FAILED')
+                      } catch (error) {
+                        if (proof && !proof.authorized()) throw new AcpForkPreDispatchError('ACP_FORK_ACCESS_DENIED')
+                        if (error instanceof AcpForkPreDispatchError) throw error
+                        throw proof
+                          ? antigravityPreDispatchError(error)
+                          : new AcpForkPreDispatchError('ACP_FORK_TEMPORARY', error)
+                      }
                       await durableSidecar.writeRecoveryState({
                         dshSessionId: sessionKey as never,
                         kind: 'outcome-unknown',
@@ -2563,10 +2739,18 @@ export class AcpProfileAdapter extends LlmAdapter {
                       })
                       intentWritten = true
                     },
-                    assertParentUnchanged,
+                    () => {
+                      assertParentUnchanged()
+                      if (options.signal?.aborted) throw new AcpForkPreDispatchError('ACP_FORK_PRECONDITION_FAILED')
+                    },
                     point,
                     async (messageId) => {
                       assertParentUnchanged()
+                      if (proof) {
+                        if (proof.cut.point.messageId !== messageId)
+                          throw new AcpForkPreDispatchError('ACP_FORK_POINT_UNSUPPORTED')
+                        return proof.reload(options.signal)
+                      }
                       const source = self.runtimeForSession(parentSessionId)
                       if (!source || source.idleNativeProcessExited) return undefined
                       if (!source.readCodexForkPrefix || self.runtimeOwners.get(source) !== parentOwner)
@@ -2574,6 +2758,15 @@ export class AcpProfileAdapter extends LlmAdapter {
                       return source.readCodexForkPrefix(parentBinding.agentSessionId, messageId, options.signal)
                     },
                   )
+                  if (proof) {
+                    try {
+                      await proof.recheck()
+                      assertParentUnchanged()
+                    } catch (error) {
+                      throw new AcpForkHistoryUnverifiedError(error)
+                    }
+                  }
+                  inheritedPrefix = proof?.cut.prefix
                   forked = true
                   forkOutcome = 'inherited'
                   forkReason = 'inherited'
@@ -2599,7 +2792,13 @@ export class AcpProfileAdapter extends LlmAdapter {
                       )
                     }
                   }
-                  if (error instanceof AcpForkPreDispatchError && error.code === 'ACP_FORK_UNSUPPORTED') {
+                  if (error instanceof AcpForkPreDispatchError && error.code === 'ACP_FORK_ACCESS_DENIED') {
+                    forkReason = 'access-denied'
+                  } else if (error instanceof AcpForkPreDispatchError && error.code === 'ACP_FORK_AUTH_REQUIRED') {
+                    forkReason = 'auth-required'
+                  } else if (error instanceof AcpForkPreDispatchError && error.code === 'ACP_FORK_TEMPORARY') {
+                    forkReason = 'candidate-not-available'
+                  } else if (error instanceof AcpForkPreDispatchError && error.code === 'ACP_FORK_UNSUPPORTED') {
                     forkReason = 'agent-does-not-advertise-fork'
                   } else if (error instanceof AcpForkPreDispatchError && error.code === 'ACP_FORK_POINT_UNSUPPORTED') {
                     forkReason = 'agent-does-not-advertise-historical-fork'
@@ -2633,14 +2832,10 @@ export class AcpProfileAdapter extends LlmAdapter {
                           generation: parentBinding.generation,
                         },
                         'ACP_FORK_UNAVAILABLE',
-                        inheritedForkMessage(
-                          hostLocale(self.hostRoot),
-                          'agent-does-not-advertise-historical-fork',
-                          session?.header?.origin,
-                        ),
+                        inheritedForkMessage(hostLocale(self.hostRoot), 'child-unverified', session?.header?.origin),
                       )
                     }
-                    const detail = `ACP session/fork outcome is unknown: ${error instanceof Error ? error.message : String(error)}`
+                    const detail = 'ACP session/fork outcome is unknown. Check the remote session before retrying.'
                     await self.recovery.block(
                       sessionKey,
                       { kind: 'outcome-unknown', cause: 'load-failed', detail },
@@ -2712,6 +2907,7 @@ export class AcpProfileAdapter extends LlmAdapter {
                   ? (priorBindingForRebind.binding.bindingEpoch ?? priorBindingForRebind.binding.generation) + 1
                   : 1),
               committedPromptOrdinal: 0,
+              ...(inheritedPrefix && { antigravityInheritedPrefix: inheritedPrefix }),
               historyBaseSeq:
                 forked && forkParentBinding !== undefined
                   ? forkParentBinding.historyBaseSeq
@@ -3715,7 +3911,33 @@ export class AcpProfileAdapter extends LlmAdapter {
                     ...(imDelivery && { imDelivery }),
                     ...(userDigest && { directTextDigest: userDigest }),
                     ...(receiptAnchor !== undefined && { activityAnchorMessageId: receiptAnchor }),
-                    ...(runtime.historyForkPoint === undefined ? {} : { historyForkPoint: runtime.historyForkPoint }),
+                    ...(runtime.historyForkPoint?.kind === 'cursor' ||
+                    runtime.historyForkPoint?.kind === 'codex-message'
+                      ? { historyForkPoint: runtime.historyForkPoint }
+                      : effectiveRuntimeOf(self.profileId, profile) === 'antigravity'
+                        ? {
+                            antigravityForkPoint:
+                              response.stopReason === 'end_turn' &&
+                              !options.signal?.aborted &&
+                              !promptSignal.aborted &&
+                              !interruptedForInput &&
+                              visibleContentEmitted &&
+                              !blockedReasons.size &&
+                              runtime.acpSessionId === continuationBinding.agentSessionId &&
+                              continuationBinding.committedPromptOrdinal > 0 &&
+                              antigravityPeer(
+                                {
+                                  runtime: effectiveRuntimeOf(self.profileId, self.readConfig()),
+                                  descriptorId: continuationBinding.launchFingerprint.descriptorId,
+                                  agent: continuationBinding.agent,
+                                  protocolVersion: continuationBinding.protocolVersion,
+                                },
+                                runtime,
+                              )
+                                ? (runtime.historyForkPoint ?? null)
+                                : null,
+                          }
+                        : {}),
                   }
             let responseLocale: string | undefined
             if (
@@ -4949,6 +5171,7 @@ export class AcpProfileAdapter extends LlmAdapter {
     const failures: unknown[] = []
     this.projectionAdmissionClosed = true
     this.settlementCloseController.abort(new DOMException('Adapter closed', 'AbortError'))
+    this.forkGrants.clear()
     const reviewsClosed = this.approvalReview?.close()
     this.sessionOperationControllers.clear()
     const retireSettlement = this.settlementOwnerDisposer
@@ -5194,6 +5417,7 @@ export class AcpProfileAdapter extends LlmAdapter {
     return {
       profileId: this.profileId,
       diagnosticDshSessionId: sessionId,
+      effectiveRuntime: runtime,
       ...(enablePlanUpdates && { enablePlanUpdates: true }),
       ...(diagnosticTrace === undefined ? {} : { diagnosticTrace }),
       onHostSettlementChanged: () => this.controlsChanged?.(sessionId),

@@ -84,6 +84,7 @@ const PINNED_REMOTE_METHODS: readonly string[] = [
   'registerNativeFork',
   'nativeForkScope',
   'nativeForkUnsupported',
+  'prepareNativeFork',
   'restoreHandoffSource',
   'retryOriginal',
   'confirmUnsentModel',

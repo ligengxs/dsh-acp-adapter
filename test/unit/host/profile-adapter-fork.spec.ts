@@ -155,6 +155,7 @@ function sidecarProxy(
     readNativeFork: sidecar.readNativeFork.bind(sidecar),
     readModeIntent: async () => undefined,
     readRecoveryState: sidecar.readRecoveryState.bind(sidecar),
+    hasUncertainDispatch: sidecar.hasUncertainDispatch.bind(sidecar),
     writeRecoveryState: overrides.writeRecoveryState ?? sidecar.writeRecoveryState.bind(sidecar),
   } as unknown as AcpSidecar
 }
@@ -319,6 +320,9 @@ describe('provider adapter ACP fork boundary', () => {
   it.each([
     ['ACP_FORK_UNSUPPORTED', /does not advertise session forking \(session\/fork\)/],
     ['ACP_FORK_PRECONDITION_FAILED', /source of this branch could not be verified/],
+    ['ACP_FORK_AUTH_REQUIRED', /Agent authentication failed/],
+    ['ACP_FORK_ACCESS_DENIED', /Fork access was revoked/],
+    ['ACP_FORK_TEMPORARY', /cannot be branched right now/],
   ] as const)('uses a typed %s failure to explain why a seeded fork was refused', async (code, reason) => {
     const { root, sidecar } = await harness()
     try {
@@ -1207,6 +1211,66 @@ describe('delegated fork history contract', () => {
 })
 
 describe('ordinary seeded fork admission', () => {
+  it.each(['unsettled-parent', 'late-guard'] as const)(
+    'blocks an uncertain parent before and immediately before dispatch (%s)',
+    async (scenario) => {
+      const { root, sidecar } = await harness()
+      const sessions = new Map<string, FixtureSession>()
+      const counts = { starts: 0, forks: 0, prompts: 0 }
+      const factory = runtimeFactory(counts, async () => undefined)
+      const startUnconfirmed = () =>
+        sidecar.beginDispatch({
+          key: 'unfinished',
+          dshSessionId: 'parent' as never,
+          provider: 'acp-test',
+          model: 'model-a',
+          state: 'dispatch-uncertain',
+          createdAt: Date.now(),
+        })
+      let forkAttempts = 0
+      const adapter = new AcpProfileAdapter(
+        'test',
+        profile,
+        seam(),
+        (id) => sessions.get(id),
+        ledgerFor(sidecar),
+        undefined,
+        (options) => {
+          const runtime = factory(options)
+          const fork = runtime.fork!
+          runtime.fork = async (...args) => {
+            forkAttempts++
+            if (scenario === 'late-guard') await startUnconfirmed()
+            return fork(...args)
+          }
+          return runtime
+        },
+        sidecar,
+      )
+      try {
+        const initial = user('invoice currently has cap=500')
+        const parent = makeSession(initial)
+        sessions.set('parent', parent)
+        await drain(adapter.stream(request('parent', initial)))
+        const marked = await parentWithReplay(sidecar, 'parent', parent)
+        sessions.set('parent', marked)
+        const input = user('continue editing')
+        sessions.set('child', childFromParent(marked, 'parent', input))
+        if (scenario === 'unsettled-parent') await startUnconfirmed()
+        const result = drain(adapter.stream(request('child', input)))
+        await expect(result).rejects.toMatchObject({ code: 'ACP_FORK_UNAVAILABLE' })
+        expect(forkAttempts).toBe(scenario === 'late-guard' ? 1 : 0)
+        expect(counts).toEqual({ starts: 1, forks: 0, prompts: 1 })
+        expect(await sidecar.hasUncertainDispatch('parent' as never)).toBe(true)
+        expect(await sidecar.readRecoveryState('child' as never)).toBeUndefined()
+        expect(await sidecar.readLatestBinding('child' as never)).toBeUndefined()
+      } finally {
+        await adapter.close()
+        await sidecar.dispose()
+        fs.rmSync(root, { recursive: true, force: true })
+      }
+    },
+  )
   it.each(['unsupported', 'busy-parent', 'missing-parent', 'old-cut'] as const)(
     'rejects %s without dispatching an empty replacement conversation',
     async (scenario) => {
