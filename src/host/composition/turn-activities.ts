@@ -1,5 +1,5 @@
 import { identifiedPlanActivity } from './identified-plans.ts'
-import { codexGuardianDenial } from '../../agents/codex.ts'
+import { CodexBrowserCompletion, codexGuardianDenial } from '../../agents/codex.ts'
 import { codeBuddyBashFailed, isCodeBuddyConnection } from '../../agents/codebuddy.ts'
 import {
   EXTERNAL_DELEGATION_PENDING_LIMIT,
@@ -131,13 +131,13 @@ export function turnActivities(host: TurnActivityHost) {
       return activity
     }
   }
-  const scheduleActivity = (activity: NormalizedActivity): void => {
+  const scheduleActivity = (activity: NormalizedActivity, owner = host.owner()): void => {
     if (typeof storage.upsertActivity !== 'function') return
     activity = withTerminalOutcome(activity)
     currentActivities.set(activity.activityId, activity)
     let activityOwner = activityOwners.get(activity.activityId)
     if (activityOwner === undefined) {
-      activityOwner = host.owner()
+      activityOwner = owner
       activityOwners.set(activity.activityId, activityOwner)
     }
     const fallbackAnchor = activityOwner.anchor
@@ -189,6 +189,60 @@ export function turnActivities(host: TurnActivityHost) {
   }
   const toolStartObservations = new Map<string, { anchor: string; seq: number }>()
   const toolContentBoundaries = new Map<string, boolean>()
+  const isCodexPeer = () => profileKind === 'codex' && runtime.agentInfo?.name === '@agentclientprotocol/codex-acp'
+  let codexMessage:
+    | {
+        messageId: string | undefined
+        observation: Observation
+        filter: CodexBrowserCompletion
+      }
+    | undefined
+  // Mutate the filter only on the content queue, including when the journal
+  // has to decide asynchronously whether a plan starts a new row.
+  const flushMessage = async (literal = false): Promise<void> => {
+    if (!codexMessage) return
+    const { filter, observation, messageId } = codexMessage
+    codexMessage = undefined
+    const text = filter.finish(literal)
+    if (text) await emitAgentContent({ type: 'text', text }, observation, messageId)
+  }
+  const breakMessage = async (): Promise<void> => {
+    if (codexMessage) await flushMessage()
+    reply.breakContent()
+  }
+  // The queue itself holds post-dispatch notifications. The old candidate
+  // remains untouched until the request is accepted, declined or uncertain.
+  type Decision = 'injected' | 'promptRequired' | 'unknown'
+  let pending: ((decision: Decision) => void) | undefined
+  let uncertain = false
+  const beginSteering = (codex: boolean) => {
+    if (!codex) {
+      const restore = reply.holdSteeringBoundary()
+      return (decision: Decision) => {
+        if (decision === 'promptRequired') restore()
+      }
+    }
+    const gate = Promise.withResolvers<Decision>()
+    pending = gate.resolve
+    scheduleContent(async () => {
+      const restore = reply.holdSteeringBoundary()
+      const decision = await gate.promise
+      if (decision === 'promptRequired') return restore()
+      uncertain = decision === 'unknown'
+      await flushMessage(uncertain)
+      reply.breakContent()
+    })
+    return (decision: Decision) => {
+      if (pending !== gate.resolve) return
+      pending = undefined
+      gate.resolve(decision)
+    }
+  }
+  const finishMessage = (): void => {
+    pending?.('unknown')
+    pending = undefined
+    if (profileKind === 'codex') scheduleContent(() => flushMessage())
+  }
   const onUpdate = (notification: AcpSessionNotification): void => {
     const update = notification.update
     if (update.sessionUpdate === 'usage_update' || update.sessionUpdate === 'config_option_update')
@@ -200,12 +254,21 @@ export function turnActivities(host: TurnActivityHost) {
     // Native child notifications are evidence for the projected child,
     // never assistant/tool output of the root DSH turn.
     if (runtime.acpSessionId !== undefined && notification.sessionId !== runtime.acpSessionId) return
+    // Only notifications behind the dispatch gate have a tentative owner.
+    // Earlier notifications must keep their snapshot even if queued work lags.
+    let owner = pending ? undefined : host.owner()
     if (update.sessionUpdate === 'plan_update' || update.sessionUpdate === 'plan_removed') {
       scheduleContent(() => {
-        const { anchor, offset } = host.owner()
+        const { anchor, offset } = owner ?? host.owner()
         const row = identifiedPlanActivity(host.profileId, sessionId, notification, anchor)
         if (!row) return
-        const contentIndex = Math.max(0, reply.position - offset)
+        // Only a new row uses this position. Replacements keep their original
+        // anchor and must leave any partial message intact.
+        const position =
+          update.sessionUpdate === 'plan_update' && codexMessage?.filter.hasPendingText
+            ? reply.positionAfterText(codexMessage.messageId)
+            : reply.position
+        const contentIndex = Math.max(0, position - offset)
         activityWriteTail = activityWriteTail
           .then(async () => {
             // Each frame replaces the whole plan. A failed, empty or removed replacement cannot
@@ -213,7 +276,7 @@ export function turnActivities(host: TurnActivityHost) {
             visiblePlanAnchors.delete(row.activityId)
             const saved = await storage.applyPlanActivity({ ...row, contentIndex })
             if (!saved) return
-            if (saved.inserted) reply.breakContent()
+            if (saved.inserted === true && update.sessionUpdate === 'plan_update') await breakMessage()
             const { display, promptAnchorMessageId } = saved.activity
             if (
               notification.sessionId === runtime.acpSessionId &&
@@ -237,6 +300,13 @@ export function turnActivities(host: TurnActivityHost) {
       return
     }
     const responseObservation = host.observe()
+    if (!owner) {
+      // Preserve receipt order while resolving the anchor after ACK or rollback.
+      scheduleContent(() => {
+        owner = host.owner()
+        responseObservation.anchor = owner.anchor
+      })
+    }
     if (completedFact !== undefined) rememberExternalFact(completedFact)
     const isToolUpdate = update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update'
     const toolId =
@@ -271,18 +341,16 @@ export function turnActivities(host: TurnActivityHost) {
       const terminal = isTerminalActivityStatus(activityStatus(toolCall.status))
       const previousTerminal = toolContentBoundaries.get(toolId)
       if (previousTerminal === undefined || (previousTerminal && !terminal)) {
-        // A first-seen terminal patch may be late; only an observed
-        // active lifecycle proves where the operation began.
-        if (!terminal)
-          toolStartObservations.set(toolId, {
-            anchor: activityOwners.get(`tool:${toolId}`)?.anchor ?? responseObservation.anchor,
-            seq: responseObservation.seq,
-          })
-        // A tool's first observation (or a new active lifecycle after a
-        // terminal one) marks its insertion point in the answer stream.
-        // A late terminal notification only updates activity state; it
-        // must not split answer text that arrived after the tool began.
-        scheduleContent(() => reply.breakContent())
+        // Only a new lifecycle splits the stream. A first-seen terminal patch
+        // has an insertion point but cannot prove when the operation began.
+        scheduleContent(() => {
+          if (!terminal)
+            toolStartObservations.set(toolId, {
+              anchor: activityOwners.get(`tool:${toolId}`)?.anchor ?? responseObservation.anchor,
+              seq: responseObservation.seq,
+            })
+          return breakMessage()
+        })
       }
       toolContentBoundaries.set(toolId, terminal)
     }
@@ -342,7 +410,7 @@ export function turnActivities(host: TurnActivityHost) {
       }
       toolChildren.set(toolId, nextChildren)
     }
-    scheduleContent(() => {
+    scheduleContent(async () => {
       const plan = normalized.find((activity) => activity.kind === 'plan')?.display?.plan
       if (plan !== undefined) session?.publishPlan?.(plan)
       for (const activity of normalized) {
@@ -354,19 +422,45 @@ export function turnActivities(host: TurnActivityHost) {
           // A tool's detail rows are nested under its original call;
           // late output must not split an unrelated streaming sentence.
           const parentPosition = isToolUpdate ? activityPositions.get(`tool:${toolId}`) : undefined
-          if (parentPosition === undefined) reply.breakContent()
+          if (parentPosition === undefined && !isToolUpdate) await breakMessage()
           activityPositions.set(activity.activityId, parentPosition ?? reply.position)
         }
-        scheduleActivity(activity)
+        scheduleActivity(activity, owner)
       }
     })
     if (update.sessionUpdate === 'agent_message_chunk') {
-      scheduleContent(async () => {
-        await emitAgentContent(update.content, responseObservation, update.messageId)
-      })
+      const { content, messageId } = update
+      if (isCodexPeer() && notification.sessionId === runtime.acpSessionId && content.type === 'text') {
+        scheduleContent(async () => {
+          if (uncertain) return emitAgentContent(content, responseObservation, messageId)
+          // Match ReplySegments.delta: omitted ids continue the last known message.
+          if (
+            codexMessage !== undefined &&
+            messageId != null &&
+            codexMessage.messageId !== undefined &&
+            codexMessage.messageId !== messageId
+          ) {
+            // The previous id might have occurred only on filtered text.
+            await breakMessage()
+          }
+          const id = messageId ?? codexMessage?.messageId
+          const filter = codexMessage?.filter ?? new CodexBrowserCompletion()
+          codexMessage = { messageId: id, observation: responseObservation, filter }
+          const text = filter.push(content.text)
+          if (text) await emitAgentContent({ ...content, text }, responseObservation, id)
+        })
+      } else {
+        scheduleContent(async () => {
+          if (codexMessage) await flushMessage()
+          await emitAgentContent(content, responseObservation, messageId)
+        })
+      }
     } else if (update.sessionUpdate === 'agent_thought_chunk') {
       const thought = update.content
-      scheduleContent(() => reply.thought(thought, update.messageId))
+      scheduleContent(async () => {
+        if (codexMessage) await flushMessage()
+        reply.thought(thought, update.messageId)
+      })
     }
   }
   const finishExternalDelegations = (): void => {
@@ -428,11 +522,14 @@ export function turnActivities(host: TurnActivityHost) {
   }
   return {
     onUpdate,
+    isCodexPeer,
+    beginSteering,
+    finishMessage,
     reviewReply,
     failedTools,
     approvalFailure(anchor: string, failures?: readonly NormalizedActivity[]): ApprovalFailure | undefined {
       const threadId = runtime.acpSessionId
-      if (profileKind !== 'codex' || runtime.agentInfo?.name !== '@agentclientprotocol/codex-acp' || !threadId) return
+      if (!isCodexPeer() || !threadId) return
       // The activity map already coalesces duplicate patches by call ID.
       const deniedTurns = new Map<string, { count: number; limit: boolean; retryAt: string | undefined }>()
       for (const { activityId } of failures ?? failedTools()) {
