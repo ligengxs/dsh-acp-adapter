@@ -122,16 +122,19 @@ describe('Antigravity verified bridge reads', () => {
     return params
   }
 
-  it.each(['taskboard_list', 'taskboard_get', 'taskboard_comments', 'list_agents'])(
-    'audits only a one-time %s grant',
+  it.each(['taskboard_list', 'taskboard_get', 'taskboard_comments', 'list_agents', 'list_subagent_models'])(
+    'never grants unattended access to %s by verified name alone',
     async (verifiedToolName) => {
       const f = await fixture()
       const handle = createAcpNativePermissionHandler({ ...f.deps, verifiedToolName, isUnattended: () => true })
-      expect(await handle(binary())).toEqual(selected('once'))
+      const params = binary()
+      params.toolCall.name = verifiedToolName
+      params.toolCall.title = verifiedToolName
+      params.toolCall._meta = { readOnlyQuery: true, isConcurrencySafe: true }
+      expect(await handle(params)).toEqual(selected('deny'))
       expect(decided(f.records)).toMatchObject({
-        decisionVia: 'external-policy',
-        selectedOptionKind: 'allow_once',
-        note: 'antigravity-bridge-read',
+        decisionVia: 'unattended-delegation',
+        selectedOptionKind: 'reject_once',
       })
       expect(f.legacy).not.toHaveBeenCalled()
       expect(f.ask).not.toHaveBeenCalled()

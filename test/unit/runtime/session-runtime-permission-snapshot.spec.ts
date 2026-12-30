@@ -12,6 +12,12 @@ import type { SubprocessSeam } from '../../../src/runtime/process/subprocess.ts'
 import { sharedTestSubprocess } from '../../fixtures/subprocess-seam-testing.ts'
 import { createAcpNativePermissionHandler, discardPermissionResponse } from '../../../src/domain/policy/permissions.ts'
 import { createPermissionCheckAudit } from '../../../src/domain/policy/events.ts'
+import { resolvePromptPermission } from '../../../src/runtime/session/prompt-permission.ts'
+import {
+  deliverPermissionResponse,
+  validateMachineSelection,
+  withdrawSelection,
+} from '../../../src/protocol/v1/permission-response.ts'
 import type { AcpMcpLease } from '../../../src/runtime/session/mcp-lease.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { createDshToolBridge } from '../../../src/host/tools/bridge.ts'
@@ -220,6 +226,129 @@ function permissionRace(changes: readonly Partial<acp.ToolCallUpdate>[]) {
   }
   return { advance, reply }
 }
+
+it.each(['reentry', 'arguments', 'completed', 'identity'] as const)(
+  'revokes a resolved selection on same-ID %s before SDK delivery',
+  async (change) => {
+    const withdraw = vi.fn(async () => {})
+    let calls = 0
+    const runtime = createRuntime(
+      async () => {
+        if (++calls > 1) return { outcome: { outcome: 'cancelled' } }
+        return Object.defineProperty(
+          { outcome: { outcome: 'selected' as const, optionId: 'allow' } },
+          withdrawSelection,
+          { value: withdraw },
+        )
+      },
+      { request: {} },
+    )
+    // Interleave a real request/update after the prompt promise settles, before
+    // the connection's SDK callback resumes. No timers or guessed microtask counts.
+    const handle = runtime['handlePermissionRequest'].bind(runtime)
+    runtime['handlePermissionRequest'] = async (params) => {
+      const response = await handle(params)
+      if (change === 'reentry') await handle(params)
+      else
+        runtime['applyUpdate']({
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: params.toolCall.toolCallId,
+            ...(change === 'arguments'
+              ? { rawInput: { command: 'changed' } }
+              : change === 'identity'
+                ? { server: 'foreign' }
+                : { status: 'completed' as const }),
+          },
+        })
+      return response
+    }
+    expect(await permissionRace([]).reply(runtime)).toEqual({ outcome: 'cancelled' })
+    expect(calls).toBe(change === 'reentry' ? 2 : 1)
+    expect(withdraw).toHaveBeenCalledOnce()
+  },
+)
+
+it.each(['success', 'cancel', 'throw'])('releases only the delivered operation on %s', async (mode) => {
+  const toolCall = { toolCallId: 'reused' }
+  const reviewedOperations = new WeakMap()
+  const snapshots = new Map([[toolCall.toolCallId, toolCall]])
+  const resolve = () =>
+    resolvePromptPermission(
+      { sessionId: 'session', toolCall, options: [] },
+      {
+        snapshots,
+        reviewedOperations,
+        lease: () => undefined,
+        review: undefined,
+        signal: undefined,
+        agent: () => undefined,
+        verifiedCwd: () => undefined,
+        isCurrent: () => true,
+        rememberFeedback() {},
+        onPermissionCheck: undefined,
+        handler: async () => ({ outcome: { outcome: 'selected', optionId: 'allow' } }),
+      },
+    )
+  const first = await resolve()
+  const second = await resolve()
+  expect((await deliverPermissionResponse(first, () => true)).outcome.outcome).toBe('cancelled')
+  expect(reviewedOperations.has(toolCall)).toBe(true)
+  if (mode === 'throw') {
+    expect(() =>
+      deliverPermissionResponse(second, () => {
+        throw new Error('retired')
+      }),
+    ).toThrow('retired')
+  } else {
+    const result = await deliverPermissionResponse(second, () => mode === 'success')
+    expect(result.outcome.outcome).toBe(mode === 'success' ? 'selected' : 'cancelled')
+  }
+  expect(reviewedOperations.has(toolCall)).toBe(false)
+})
+
+it('delivers only ordinary ACP fields including metadata to the SDK', async () => {
+  const response = Object.defineProperties(
+    {
+      outcome: { outcome: 'selected' as const, optionId: 'allow' },
+      _meta: { source: 'fixture' },
+      local: 'private',
+    },
+    {
+      [validateMachineSelection]: { value: () => true },
+      [withdrawSelection]: { value: vi.fn() },
+    },
+  )
+  const delivered = await deliverPermissionResponse(response, () => true)
+  expect(Reflect.ownKeys(delivered)).toEqual(['outcome', '_meta'])
+  expect(Object.getPrototypeOf(delivered)).toBe(Object.prototype)
+  expect(delivered).toEqual({ outcome: response.outcome, _meta: response._meta })
+})
+
+it('withdraws a selection revoked after prompt validation before the SDK delivers it', async () => {
+  let current = true
+  const withdraw = vi.fn(async () => {})
+  const runtime = createRuntime(
+    async () => {
+      const response: acp.RequestPermissionResponse = { outcome: { outcome: 'selected', optionId: 'allow' } }
+      return Object.defineProperties(response, {
+        [validateMachineSelection]: {
+          value: () => {
+            queueMicrotask(() => {
+              current = false
+            })
+            return current
+          },
+        },
+        [withdrawSelection]: { value: withdraw },
+      })
+    },
+    { request: {} },
+  )
+  expect(await permissionRace([]).reply(runtime)).toEqual({ outcome: 'cancelled' })
+  expect(withdraw).toHaveBeenCalledOnce()
+})
 
 async function permissionBridge(profile?: 'devin') {
   const agent = { id: 'permission-snapshot-session', inbox: { nextStep: [], nextTurn: [] }, inject: vi.fn() }
@@ -961,7 +1090,8 @@ describe('AcpSessionRuntime prompt-scoped permission snapshots', () => {
     expect(JSON.parse(received.join(''))).toEqual({ outcome: { outcome: 'cancelled' } })
   })
 
-  it('checks wire identity before presenting a normalized native approval without changing arguments', async () => {
+  it('keeps native approval on the checked snapshot without invoking activity presentation', async () => {
+    const present = vi.fn()
     const checked: acp.ToolCallUpdate[] = [],
       shown: acp.ToolCallUpdate[] = []
     let reviewContext: import('../../../src/runtime/session/session-runtime.ts').AcpPermissionReviewContext | undefined
@@ -985,6 +1115,7 @@ describe('AcpSessionRuntime prompt-scoped permission snapshots', () => {
           return { reason: 'identity-unmatched' }
         },
         presentTool(call) {
+          present(call)
           return { ...call, title: 'bash', name: 'bash', kind: 'execute' }
         },
         async close() {},
@@ -1001,13 +1132,8 @@ describe('AcpSessionRuntime prompt-scoped permission snapshots', () => {
       title: 'Run visible command',
       rawInput: { command: 'printf SNAPSHOT_OK' },
     })
-    expect(shown[0]).toMatchObject({
-      name: 'bash',
-      title: 'bash',
-      kind: 'execute',
-      rawInput: { command: 'printf SNAPSHOT_OK' },
-    })
-    expect(shown[0]?.toolCallId).toBe(checked[0]?.toolCallId)
+    expect(present.mock.calls.map(([call]) => call.sessionUpdate)).toEqual(['tool_call', 'tool_call_update'])
+    expect(shown[0]).toEqual(checked[0])
   })
   it('delivers the original human choice after the parent task evidence changes on an otherwise live request', async () => {
     let parentCurrent = true

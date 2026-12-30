@@ -3,6 +3,15 @@ import { randomUUID } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 import type * as acp from '@agentclientprotocol/sdk'
 import {
+  discardPermissionResponse,
+  permissionResponseCurrent,
+  validateMachineSelection,
+  validatePermissionResponse,
+  withdrawSelection,
+  type PendingPermissionResponse,
+} from '../../protocol/v1/permission-response.ts'
+export { discardPermissionResponse, permissionResponseCurrent, validatePermissionResponse }
+import {
   readExternalPolicyDecision,
   type AcpElicitationPolicyRequest,
   type AcpExternalPolicyDecision,
@@ -19,6 +28,7 @@ import type {
 } from './elicitation.ts'
 import { permissionQuestionTranslation, type AcpQuestionText } from '../../contract/permission-question.ts'
 import { permissionCopy, type PermissionCopy } from './permission-copy.ts'
+import { nativeAntigravityPermission, permissionOperation, type PermissionOperation } from './permission-operation.ts'
 import {
   ACP_PERMISSION_AUDIT_KIND,
   createPermissionAskedAudit,
@@ -32,10 +42,6 @@ import {
 export type { AcpApprovalOutcome } from './events.ts'
 const ACP_PERMISSION_OPTIONS_MAX = 128
 const ACP_PERMISSION_ID_MAX_BYTES = 512
-
-// Only the ACP hop is automatic. Host dispatch still checks the current
-// tool registration, sandbox, guards and any DSH approval requirements.
-const antigravityBoardReads = new Set(['taskboard_list', 'taskboard_get', 'taskboard_comments', 'list_agents'])
 
 const dshTeamPresentation = Symbol('dsh-team-permission-presentation')
 interface DshTeamPermissionPresentation {
@@ -113,6 +119,8 @@ export interface AcpNativePermissionBridgeDeps {
   readonly isUnattended?: () => boolean
   readonly patchTargets?: readonly AcpPatchTarget[]
   readonly verifiedToolName?: string
+  /** Local proof tied to this request, its declaration, definition and prompt. */
+  readonly readOnlyQueryCurrent?: () => boolean
   readonly onPolicyDenial?: (feedback: AcpPermissionFeedback) => void
   /** Local elicitation can also use the approval card, but its synthetic choices are not an ACP request. */
   readonly syntheticApproval?: boolean
@@ -134,30 +142,6 @@ export interface AcpNativePermissionBridgeDeps {
   readonly onUnavailable?: (issue: AcpNativeQuestionUnavailable) => void | Promise<void>
   readonly audit?: AcpPermissionAuditChannel
   readonly now?: () => number
-}
-
-// Kept on the local response only. The ACP SDK serializes just the protocol fields.
-const withdrawSelection = Symbol('withdraw-selected-permission')
-const validateMachineSelection = Symbol('validate-machine-selection')
-type PendingPermissionResponse = acp.RequestPermissionResponse & {
-  [withdrawSelection]?: () => Promise<unknown>
-  [validateMachineSelection]?: () => boolean
-}
-
-/** A machine selection depends on the review evidence remaining valid until the wire reply. */
-export function permissionResponseCurrent(response: PendingPermissionResponse): boolean {
-  return response[validateMachineSelection]?.() !== false
-}
-
-export function validatePermissionResponse(response: PendingPermissionResponse) {
-  return permissionResponseCurrent(response) ? response : discardPermissionResponse(response)
-}
-
-export async function discardPermissionResponse(
-  response: PendingPermissionResponse,
-): Promise<acp.RequestPermissionResponse> {
-  await response[withdrawSelection]?.()
-  return cancelled()
 }
 
 function cancelled(): acp.RequestPermissionResponse {
@@ -208,7 +192,7 @@ function visibleCommand(value: string): string {
     return `\\x${code.toString(16).padStart(2, '0')}`
   })
 }
-const commandKeys = ['command', 'cmd', 'CommandLine', 'argv'] as const
+const commandKeys = ['command', 'cmd', 'CommandLine', 'command_line', 'argv'] as const
 export function commandOf(tool: acp.RequestPermissionRequest['toolCall']): string | undefined {
   if (typeof tool.rawInput === 'string') return tool.rawInput
   return firstString(recordValue(tool.rawInput), commandKeys)
@@ -492,6 +476,7 @@ function filePermissionText(
 /** Keep targets and unknown scope visible; verified Team task prose stays in raw-request details. */
 function permissionFacts(
   tool: acp.RequestPermissionRequest['toolCall'],
+  operation: PermissionOperation,
   copy: PermissionCopy,
   surface: 'approval' | 'question',
   profile?: AcpNativeQuestionProfile,
@@ -510,14 +495,13 @@ function permissionFacts(
       ? copy.terminalScope[verifiedToolName as keyof typeof copy.terminalScope]
       : undefined
   if (terminalScope) lines.push(terminalScope)
-  // Terminal input can be a keystroke rather than a command. Show it verbatim with its target below.
-  const missingInput = verifiedToolName === 'terminal_send' && typeof recordValue(tool.rawInput)?.text !== 'string'
-  if (tool.kind === 'execute' && (!terminalScope || command !== undefined || missingInput)) {
+  if (operation.channel === 'shell') {
     lines.push(command === undefined ? copy.unknownCommand : `${command.label}: ${visibleCommand(command.value)}`)
   }
 
   let input = tool.rawInput
-  const record = recordValue(input)
+  // Generic MCP keys (including cwd, description and command) are opaque data.
+  const record = operation.channel === 'generic-mcp' ? undefined : recordValue(input)
   let directory: string | undefined
   if (record !== undefined) {
     const team =
@@ -699,6 +683,14 @@ export function createAcpNativePermissionHandler(
     const id = requestId()
     const nativeInteractionCall =
       deps.nativeQuestionProfile === 'antigravity' && isAntigravityInteractionCall(params.toolCall)
+    if (
+      deps.permissionProfile === 'antigravity' &&
+      !deps.syntheticApproval &&
+      !nativeInteractionCall &&
+      deps.verifiedToolName === undefined &&
+      !deps.humanReviewOnly
+    )
+      params = { ...params, toolCall: nativeAntigravityPermission(params.toolCall) }
     let evaluate: AcpNativeApprovalService['evaluateExternal']
     const realDevin = deps.permissionProfile === 'devin' && !deps.syntheticApproval
     const reviewable = realDevin || (!deps.syntheticApproval && deps.permissionProfile === undefined)
@@ -708,6 +700,9 @@ export function createAcpNativePermissionHandler(
         : undefined
     let humanCard = reviewer !== undefined || deps.humanReviewOnly !== undefined
     let reviewCall = params.toolCall
+    const team = (params.toolCall as { readonly [dshTeamPresentation]?: DshTeamPermissionPresentation })[
+      dshTeamPresentation
+    ]
     let agent: unknown
     try {
       assertBounds(params.toolCall.toolCallId, params.options)
@@ -728,12 +723,8 @@ export function createAcpNativePermissionHandler(
       if (evaluate !== undefined || humanCard) {
         // Keep the policy facts, audit and eventual option mapping on the same
         // snapshot, including while the first durable append is pending.
-        const team = (params.toolCall as { readonly [dshTeamPresentation]?: DshTeamPermissionPresentation })[
-          dshTeamPresentation
-        ]
         params = structuredClone(params)
         reviewCall = reviewer?.toolCall === undefined ? params.toolCall : structuredClone(reviewer.toolCall)
-        if (team !== undefined) params.toolCall = withDshTeamPermissionPresentation(params.toolCall, team)
       }
     } catch {
       deps.log?.('dsh-acp native permission rejected by bounds')
@@ -757,6 +748,14 @@ export function createAcpNativePermissionHandler(
         return false
       }
     }
+    const operation = permissionOperation(params.toolCall, deps.verifiedToolName, deps.permissionProfile)
+    const displayCall = {
+      ...params.toolCall,
+      ...(operation.displayKind !== undefined && { kind: operation.displayKind }),
+    }
+    const display = team ? withDshTeamPermissionPresentation(displayCall, team) : displayCall
+    const fileText = (text: PermissionCopy, surface: 'approval' | 'question', targets?: readonly AcpPatchTarget[]) =>
+      operation.channel === 'generic-mcp' ? undefined : filePermissionText(display, text, realDevin, surface, targets)
     const current = () => !signal?.aborted && deps.getAgent() === agent && deps.requestCurrent?.() !== false
     const cancelForAuditFailure = async () => {
       if (current()) {
@@ -849,7 +848,7 @@ export function createAcpNativePermissionHandler(
     let policyDeferredToHuman = false
     if (evaluate !== undefined) {
       let parsed: AcpExternalPolicyExplanation
-      let boardRead = false
+      let queryGrant = false
       try {
         const policy = await evaluate.call(deps.approval, {
           agent,
@@ -860,17 +859,17 @@ export function createAcpNativePermissionHandler(
           ...(signal === undefined ? {} : { signal }),
         })
         // A registered rule can explicitly return not-applicable to end its chain in a human card.
-        boardRead =
+        queryGrant =
           policy === NO_EXTERNAL_POLICY &&
           deps.permissionProfile === 'antigravity' &&
           deps.audit !== undefined &&
           !deps.humanReviewOnly &&
           binary?.reject !== undefined &&
           deps.verifiedToolName !== undefined &&
-          antigravityBoardReads.has(deps.verifiedToolName)
+          deps.readOnlyQueryCurrent?.() === true
         parsed =
           policy === NO_EXTERNAL_POLICY
-            ? { decision: boardRead ? 'allow-once' : 'not-applicable' }
+            ? { decision: queryGrant ? 'allow-once' : 'not-applicable' }
             : readExternalPolicyDecision(policy)
         policyDeferredToHuman = policy !== NO_EXTERNAL_POLICY && parsed.decision === 'not-applicable'
       } catch {
@@ -899,16 +898,24 @@ export function createAcpNativePermissionHandler(
       if (outcome === 'allow-once' || outcome === 'deny-once') {
         const kind = outcome === 'allow-once' ? 'allow_once' : 'reject_once'
         const option = automaticOnceOption(params.options, kind, realDevin)
-        if (option && (outcome === 'deny-once' || !deps.humanReviewOnly))
-          return decide(
+        if (option && (outcome === 'deny-once' || !deps.humanReviewOnly)) {
+          const response = await decide(
             {
               outcome: 'selected',
               optionId: option.optionId,
               selectedOptionKind: kind,
-              ...(boardRead && { note: 'antigravity-bridge-read' }),
+              ...(queryGrant && { note: 'antigravity-declared-read-only-query' }),
             },
             'external-policy',
           )
+          if (queryGrant && response.outcome.outcome === 'selected') {
+            Object.defineProperty(response, validateMachineSelection, {
+              value: () => current() && deps.readOnlyQueryCurrent?.() === true,
+            })
+            return validatePermissionResponse(response)
+          }
+          return response
+        }
         // An ambiguous allow needs the full human choice; an unrepresentable
         // denial must never offer a later human grant as a fallback.
         if (outcome === 'deny-once')
@@ -927,6 +934,7 @@ export function createAcpNativePermissionHandler(
         deps.audit === undefined ? undefined : append,
         deps.now ?? Date.now,
         signal,
+        display,
       )
       if (outcome.kind === 'cancel' || !current()) return decide({ outcome: 'cancelled', note: 'cancelled' }, via)
       if (outcome.kind === 'allow' || outcome.kind === 'deny') {
@@ -997,16 +1005,17 @@ export function createAcpNativePermissionHandler(
       binary !== undefined
     ) {
       try {
-        const commandLine = params.toolCall.kind === 'execute' ? commandOf(params.toolCall) : undefined
+        const commandLine = operation.channel === 'shell' ? commandOf(display) : undefined
         const reason = (text: PermissionCopy) =>
           [
             ...(humanPolicyReason === undefined ? [] : [humanPolicyReason(text)]),
             permissionFacts(
-              params.toolCall,
+              display,
+              operation,
               text,
               'approval',
               deps.nativeQuestionProfile,
-              filePermissionText(params.toolCall, text, realDevin, 'approval'),
+              fileText(text, 'approval'),
               deps.verifiedToolName,
             ),
             binaryChoiceLine(text.allowOnce, binary.allow),
@@ -1055,19 +1064,18 @@ export function createAcpNativePermissionHandler(
     const questionId = `acp-permission:${id}`
     try {
       const render = (text: PermissionCopy): AcpQuestionText => {
-        const file = nativeInteractionQuestion
-          ? undefined
-          : filePermissionText(params.toolCall, text, realDevin, 'question', patchTargets)
+        const file = nativeInteractionQuestion ? undefined : fileText(text, 'question', patchTargets)
         const detail = nativeInteractionQuestion
-          ? permissionQuestionDetail(params.toolCall, text)
-          : (file?.detail ?? permissionRequestDetail(params.toolCall))
+          ? permissionQuestionDetail(display, text)
+          : (file?.detail ?? permissionRequestDetail(display))
         return {
           question: nativeInteractionQuestion
             ? params.toolCall.title!
             : [
                 humanPolicyReason?.(text),
                 permissionFacts(
-                  params.toolCall,
+                  display,
+                  operation,
                   text,
                   'question',
                   deps.nativeQuestionProfile,

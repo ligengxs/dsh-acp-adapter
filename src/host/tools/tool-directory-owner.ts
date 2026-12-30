@@ -4,6 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { AcpHostSettlementError } from '../../runtime/session/mcp-lease.ts'
 import type { ReadStepToolAdmission, StepToolAdmission } from './step-tool-admissions.ts'
+import type { ReadOnlyQueryClaim } from './read-only-query.ts'
 
 interface ToolDirectoryOptions {
   readonly agent: Agent
@@ -26,6 +27,7 @@ interface ToolDirectoryPrompt {
 interface PermissionFence {
   readonly prompt: ToolDirectoryPrompt
   readonly signal: AbortSignal
+  readonly query?: ReadOnlyQueryClaim
   /** A set holds only ambiguous claims. All must remain live for a manual decision. */
   readonly target: ToolDefinition | Set<ToolDefinition>
 }
@@ -131,15 +133,17 @@ export class ToolDirectoryOwner {
     request: object,
     prompt: ToolDirectoryPrompt,
     target: ToolDefinition | Set<ToolDefinition>,
+    query?: ReadOnlyQueryClaim,
   ): AbortSignal {
     const signals = [this.options.lifetime, prompt.signal ?? AbortSignal.abort(), this.permissionGeneration.signal]
+    if (query) signals.push(query.signal)
     for (const definition of target instanceof Set ? target : [target]) {
       const lifetime = this.toolLifetimes.get(definition.name)!
       if (!this.isDefinitionLive(definition)) lifetime.abort(new Error('DSH tool withdrawn'))
       signals.push(lifetime.signal)
     }
     const signal = AbortSignal.any(signals)
-    this.permissionFences.set(request, { prompt, signal, target })
+    this.permissionFences.set(request, { prompt, signal, target, ...(query && { query }) })
     return signal
   }
 
@@ -150,6 +154,7 @@ export class ToolDirectoryOwner {
   validatePermission(request: object, identify: () => ToolDefinition | undefined): boolean {
     const fence = this.permissionFences.get(request)
     if (fence === undefined || fence.signal.aborted || !this.isCurrent(fence.prompt)) return false
+    if (fence.query && !fence.query.isCurrent()) return false
     const { target } = fence
     if (target instanceof Set)
       return target.size > 0 && [...target].every((definition) => this.isDefinitionLive(definition))

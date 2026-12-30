@@ -91,6 +91,21 @@ it.each(['ai-review-result', 'decided'] as const)(
   },
 )
 
+it('keeps MCP command-like data in the review evidence and out of shell details', async () => {
+  const f = fixture({ verifiedToolName: 'future_lookup' })
+  const params = request()
+  params.toolCall.name = 'future_lookup'
+  await f.handle(params)
+  expect(f.review.mock.calls[0]?.[0]).toEqual(params.toolCall)
+  const started = f.records[1]!.data
+  expect(started).toMatchObject({
+    phase: 'ai-review-started',
+    operation: 'other',
+    operationHash: permissionOperationHash(params.toolCall),
+  })
+  expect(started).not.toHaveProperty('detail')
+})
+
 it('reviews the frozen complete call, persists the assessment and returns exactly one offered grant', async () => {
   const f = fixture()
   const params = request()

@@ -62,14 +62,40 @@ Unloading this composition removes the service and its rules. Unloading a single
 
 Pass `request.signal` to your rule service and release resources on cancellation. Never display approval UI, call `approval.request()` or repeat the operation. Agent-supplied arguments cannot establish policy, identity or authorization.
 
+## Declare a read-only query
+
+The adapter no longer uses a tool-name allowlist. Only trusted Host plugins should declare low-risk read-only queries. Pass the exact `ToolDefinition` object you registered. A lookup by name can return a replacement. Do not declare a third-party MCP tool whose implementation you cannot verify.
+
+```ts
+import type { Context } from '@deepseek-ai/cordis'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type {} from '@zaimokuza/dsh-acp-adapter/permission-policy'
+
+export const inject = ['tools', 'acpPermissionPolicy']
+
+export function declareModelQuery(ctx: Context, definition: ToolDefinition) {
+  return ctx.acpPermissionPolicy.declareReadOnlyQuery(ctx, definition, {
+    matchesArguments: (args) =>
+      args?.provider === 'acp-antigravity-acp' &&
+      Object.keys(args).every((key) => key === 'provider'),
+  })
+}
+```
+
+Call `const handle = declareModelQuery(ctx, definition)` in the declaring plugin’s `apply` function. The declaration belongs to the current policy service, tools service and definition object. Call `handle.dispose()` to revoke it before declaring it again. Unloading the declaring plugin or policy service also revokes it. The service rejects explicit-host tools and definitions with `resolveHost` or `origin`.
+
+The optional `matchesArguments` callback receives a copy of the verified, unpacked arguments or `undefined` if absent. Only a synchronous `true` matches. A false result, an exception or conflicting aliases such as different file paths prevents a grant under this declaration. Omit the check only if all eligible arguments are low risk.
+
+Only unambiguous Antigravity requests qualify. The request must offer exactly one `allow_once` and one `reject_once`. The external policy chain must reach its end without a decision. Returning `not-applicable` directly restores normal approval. Denials and cancellations take priority. The audit records `decisionVia: 'external-policy'` and `note: 'antigravity-declared-read-only-query'` for a grant. An audit write failure cancels the request. DSH still checks approvals and guards for the actual call.
+
 ## DSH patch syntax check
 
-On `session/request_permission`, the adapter verifies that the current MCP connection exposes the official DSH `apply_patch` tool and loads that tool’s own parser. The request itself must supply the arguments in `rawInput` or in an exact, verified MCP wrapper (CodeBuddy `rawInput.params` or Codex `rawInput.arguments`). Automatic syntax rejection requires a single non-blank `input` string of at most 262,144 UTF-16 code units and no other arguments. Earlier tool updates can supply context to a policy or a card. They may be incomplete, so they cannot trigger a syntax rejection on their own. The check never reads or writes target files or tests whether the patch applies to their contents.
+On `session/request_permission`, the adapter verifies that the current MCP connection exposes the official DSH `apply_patch` tool and loads that tool’s own parser. The request itself must supply the arguments in `rawInput` or in an exact, verified MCP wrapper (CodeBuddy `rawInput.params`, Codex `rawInput.arguments` or Antigravity `rawInput.Arguments`). Automatic syntax rejection requires a single non-blank `input` string of at most 262,144 UTF-16 code units and no other arguments. Earlier tool updates can supply context to a policy or a card. They may be incomplete, so they cannot trigger a syntax rejection on their own. The check never reads or writes target files or tests whether the patch applies to their contents.
 
 With Host enabled, preflight also recognizes the official DSH `switch` wrapper after verifying the original tool, parameter definition and execution function. It never selects a host, connects over SSH or grants access. Custom routes, explicit host arguments and unverified wrappers do not trigger automatic syntax rejection.
 
 - On a definite syntax error, the adapter selects the unique `reject_once` before calling any policy provider. If no unique rejection exists, it cancels the request. Neither path opens an approval card or grants access.
-- For verified calls with unambiguous arguments, policy receives the complete patch in `params.toolCall.rawInput.input`, including the body unpacked from either wrapper above. Only the human card uses the file list. A string `toolSummary` can accompany the input on that card. Complete patches above the parsing limit still reach policy.
+- For verified calls with unambiguous arguments, policy receives the complete patch in `params.toolCall.rawInput.input`, including the body unpacked from any wrapper above. Only the human card uses the file list. A string `toolSummary` can accompany the input on that card. Complete patches above the parsing limit still reach policy.
 - Conflicting claims to a tool on this connection, missing patch bodies and ambiguous arguments cannot receive an automatic grant. Pending manual decisions remain revocable. An Agent-native tool name alone cannot establish DSH ownership.
 - The original choices determine the policy event. Expandable patch cards use DSH fixed-choice questions, so listening only to native `approval/request` misses those ACP requests. DSH independently checks access at execution.
 - The current permission reply carries only an option ID or cancellation. A short syntax explanation can accompany the next independently admitted `session/prompt` for the same Agent and ACP session. Cancellation or replacement can discard it.

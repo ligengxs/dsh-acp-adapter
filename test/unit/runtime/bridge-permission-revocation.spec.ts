@@ -2,6 +2,12 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type * as acp from '@agentclientprotocol/sdk'
 import { createDshToolBridge } from '../../../src/host/tools/bridge.ts'
+import { nativeAntigravityPermission } from '../../../src/domain/policy/permission-operation.ts'
+import {
+  createAcpNativePermissionHandler,
+  NO_EXTERNAL_POLICY,
+  type AcpNativeApprovalService,
+} from '../../../src/domain/policy/permissions.ts'
 import { resolvePromptPermission } from '../../../src/runtime/session/prompt-permission.ts'
 import type { AcpMcpLease } from '../../../src/runtime/session/mcp-lease.ts'
 import { AcpSessionRuntime } from '../../../src/runtime/session/session-runtime.ts'
@@ -12,12 +18,12 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
-async function antigravityBridge() {
+async function permissionBridge(profile = 'antigravity', extra: string[] = []) {
   const owner = new Context()
   cleanups.push(() => owner.fiber.dispose())
   const agent = { id: 'lead', inbox: { nextStep: [], nextTurn: [] } }
   const definitions = new Map(
-    ['target', 'unrelated', 'taskboard_list'].map((name) => [
+    ['target', 'unrelated', 'taskboard_list', ...extra].map((name) => [
       name,
       { name, description: name, parameters: { type: 'object' as const, properties: {} } },
     ]),
@@ -40,7 +46,7 @@ async function antigravityBridge() {
       return () => listeners.delete(name)
     },
   } as unknown as Context
-  const lease = await createDshToolBridge(ctx, agent.id, { mcpCapabilities: { http: true } }, 'antigravity', [
+  const lease = await createDshToolBridge(ctx, agent.id, { mcpCapabilities: { http: true } }, profile, [
     ...definitions.values(),
   ])
   if (lease === undefined) throw new Error('Missing bridge fixture')
@@ -50,8 +56,213 @@ async function antigravityBridge() {
   return { lease, server, definitions, listeners }
 }
 
+async function approval(
+  name: string,
+  args: Record<string, unknown>,
+  denyExecute = false,
+  native?: Partial<acp.ToolCallUpdate>,
+) {
+  const { lease, server } = await permissionBridge('antigravity', [name])
+  const activity = vi.spyOn(lease, 'presentTool')
+  const inspect = vi.spyOn(lease, 'inspectPermission')
+  const patch = vi.spyOn(lease, 'inspectPatch')
+  const agent = {}
+  const request = vi.fn<AcpNativeApprovalService['request']>(async () => 'rejected')
+  const evaluateBinary = vi.fn<NonNullable<AcpNativeApprovalService['evaluateBinary']>>(async ({ params }) =>
+    denyExecute && params.toolCall.kind === 'execute' ? { decision: 'deny-once' as const } : NO_EXTERNAL_POLICY,
+  )
+  const toolCall: acp.ToolCallUpdate = native
+    ? { toolCallId: 'native', rawInput: args, ...native }
+    : name === 'run_command'
+      ? { toolCallId: 'native', name, kind: 'execute', rawInput: args }
+      : {
+          toolCallId: 'lazy',
+          name: 'call_mcp_tool',
+          title: 'MCP Tool ' + name,
+          kind: 'execute',
+          rawInput: { ServerName: server.name, ToolName: name, Arguments: args },
+        }
+  const params: acp.RequestPermissionRequest = {
+    sessionId: 'session',
+    toolCall,
+    options: [
+      { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+    ],
+  }
+  const original = structuredClone(params)
+  const result = await resolvePromptPermission(params, {
+    snapshots: new Map(),
+    reviewedOperations: new WeakMap(),
+    lease: () => lease,
+    review: undefined,
+    signal: undefined,
+    agent: () => undefined,
+    verifiedCwd: () => undefined,
+    isCurrent: () => true,
+    rememberFeedback() {},
+    onPermissionCheck: undefined,
+    handler: (params, signal, _feedback, _review, verifiedToolName, hints) =>
+      createAcpNativePermissionHandler({
+        ...hints,
+        ...(verifiedToolName && { verifiedToolName }),
+        getAgent: () => agent,
+        approval: { request, evaluateBinary },
+        permissionProfile: 'antigravity',
+        nativeQuestionProfile: 'antigravity',
+      })(params, signal),
+  })
+  expect(inspect).toHaveBeenCalledOnce()
+  expect(activity).not.toHaveBeenCalled()
+  expect(params).toEqual(original)
+  return { result, patch, card: request.mock.lastCall?.[0], policy: evaluateBinary.mock.lastCall?.[0] }
+}
+
+it.each([
+  { name: 'list_subagent_models', args: { provider: 'acp-antigravity-acp' } },
+  { name: 'future_lookup', args: { command: 'data', argv: ['x'], cwd: 'data', extra: { nested: true } } },
+  { name: 'terminal_send', args: { text: 'x', command: 'data', submit: false } },
+])('discloses $name as MCP data on both localized cards', async ({ name, args }) => {
+  const { card, policy } = await approval(name, args)
+  expect(policy?.params.toolCall).toMatchObject({ kind: 'execute', name, rawInput: args })
+  expect(card).toMatchObject({ toolName: name, toolArgs: args })
+  expect(card).not.toHaveProperty('commandLine')
+  for (const reason of [card!.displayReason!.en, card!.displayReason!.zh]) {
+    expect(reason).toContain(name)
+    expect(reason).toContain(JSON.stringify(args, null, 2))
+    expect(reason).not.toMatch(/未提供命令详情|Command details were not provided/)
+  }
+})
+
+it.each([{ name: 'bash', kind: 'other' as const }, {}])(
+  'preserves AGY execute denials for native %j',
+  async (native) => {
+    const args = { CommandLine: 'echo ok', cwd: 'one', Cwd: 'two', extra: 42 }
+    const { card, policy, result } = await approval('native', args, true, native)
+    expect(policy?.params.toolCall).toMatchObject({ kind: 'execute', rawInput: args })
+    expect(card).toBeUndefined()
+    expect(result.outcome).toMatchObject({ optionId: 'no' })
+  },
+)
+
+it.each([
+  { label: 'foreign server', args: { server: 'foreign', tool: 'lookup', CommandLine: 'data' }, call: {} },
+  { label: 'top-level server', args: { CommandLine: 'data' }, call: { server: 'foreign' } },
+  { label: 'bash without kind', args: { CommandLine: 'data' }, call: { name: 'bash' } },
+  { label: 'non-string command', args: { CommandLine: ['data'] }, call: {} },
+  { label: 'MCP title', args: { CommandLine: 'data' }, call: { title: 'dshteam_foreign_lookup' } },
+])('keeps $label outside native AGY execute policy and command injection', async ({ args, call }) => {
+  const { policy, card } = await approval('native', args, true, { toolCallId: 'native', ...call })
+  expect(policy?.params.toolCall.kind).toBeUndefined()
+  expect(card?.toolArgs).toEqual(args)
+  expect(card).not.toHaveProperty('commandLine')
+})
+
+it.each(['call', 'rawInput', '_meta'])('excludes all MCP identity markers on %s from both AGY signatures', (where) => {
+  for (const key of [
+    'server',
+    'serverName',
+    'ServerName',
+    'tool',
+    'toolName',
+    'ToolName',
+    'mcp',
+    'is_mcp_tool_call',
+    'claudeCode',
+    'cognition.ai/unknown',
+    'codebuddy.ai/unknown',
+  ]) {
+    for (const signature of [{ name: 'bash', kind: 'other' as const }, {}]) {
+      const marker = { [key]: false }
+      const call = {
+        toolCallId: 'opaque',
+        ...signature,
+        rawInput: { CommandLine: 'data', ...(where === 'rawInput' && marker) },
+        ...(where === 'call' && marker),
+        ...(where === '_meta' && { _meta: marker }),
+      }
+      expect(nativeAntigravityPermission(call)).toBe(call)
+    }
+  }
+})
+
+it('warns for native AGY bash even when classified as other', async () => {
+  const { card } = await approval('native', {}, false, { name: 'bash', kind: 'other' })
+  expect(card?.displayReason?.zh).toContain('未提供命令详情')
+})
+
+it('passes command_line only on a command channel', async () => {
+  const args = { command_line: 'echo native' }
+  const { card } = await approval('run_command', args)
+  expect(card?.commandLine).toBe(args.command_line)
+  expect(card?.reason).not.toContain('Command details were not provided')
+  const query = await approval('future_query', args)
+  expect(query.card).not.toHaveProperty('commandLine')
+  expect(query.card?.toolArgs).toEqual(args)
+})
+
+it('never recasts an unverified MCP wrapper as native bash', async () => {
+  const args = { ServerName: 'untrusted', ToolName: 'bash', CommandLine: 'opaque' }
+  const { policy } = await approval('native', args, true, { name: 'bash', kind: 'other' })
+  expect(policy?.params.toolCall).toMatchObject({ kind: 'other', rawInput: args })
+})
+
+it.each(['bash', 'pwsh', 'run_command'])('warns when %s has no command', async (name) => {
+  const { card } = await approval(name, {})
+  expect(card?.displayReason?.zh).toContain('未提供命令详情')
+  expect(card?.displayReason?.en).toContain('Command details were not provided')
+})
+
+it.each(['bash', 'pwsh', 'run_command'])('passes the actual %s command to native approval', async (name) => {
+  const { card } = await approval(name, { CommandLine: 'echo ok' })
+  expect(card?.commandLine).toBe('echo ok')
+  expect(card?.reason).toContain('echo ok')
+})
+
+it.each(['read', 'edit'])('keeps conflicting %s paths in policy and approval', async (name) => {
+  const args = { path: 'one', file_path: 'two', extra: true }
+  const { card, policy } = await approval(name, args)
+  expect(policy?.params.toolCall.rawInput).toEqual(args)
+  expect(card?.toolArgs).toEqual(args)
+  expect(card?.reason).toContain('"path": "one"')
+  expect(card?.reason).toContain('"file_path": "two"')
+  expect(card?.reason).not.toContain('Command details were not provided')
+})
+
+it('preserves execute denials independently of file display and never consumes activity receipts', async () => {
+  const { result, card, policy } = await approval('read', { path: 'one' }, true)
+  expect(policy?.params.toolCall.kind).toBe('execute')
+  expect(result.outcome).toMatchObject({ optionId: 'no' })
+  expect(card).toBeUndefined()
+})
+
+it('checks a verified lazy execute patch with direct input', async () => {
+  const { patch } = await approval('apply_patch', { input: 'invalid' })
+  expect(patch).toHaveBeenCalledOnce()
+})
+
+it.each(['codex', 'codebuddy', 'opencode', 'devin', 'claude'])(
+  'rejects foreign peer evidence on %s',
+  async (profile) => {
+    const { lease, server } = await permissionBridge(profile)
+    const toolName = 'mcp__' + server.name + '__target'
+    for (const _meta of [
+      ...(profile === 'claude' ? [] : [{ claudeCode: { toolName } }]),
+      ...(profile === 'devin' ? [] : [{ 'cognition.ai/toolName': toolName }]),
+    ]) {
+      const params = { sessionId: 's', toolCall: { toolCallId: 'foreign', _meta }, options: [] }
+      expect(await lease.inspectPermission!(params)).toMatchObject({
+        reason: 'identity-unmatched',
+        structuredIdentityPresent: false,
+        unverifiedMcp: true,
+      })
+      expect(lease.permissionSignal!(params)).toBeUndefined()
+    }
+  },
+)
+
 it('audits the live lazy MCP target, suppresses human-only routing and withdraws a late grant', async () => {
-  const { lease, server, definitions, listeners } = await antigravityBridge()
+  const { lease, server, definitions, listeners } = await permissionBridge()
   const request = (name = 'taskboard_list'): acp.RequestPermissionRequest => ({
     sessionId: 'session',
     toolCall: {
@@ -113,12 +324,21 @@ it('audits the live lazy MCP target, suppresses human-only routing and withdraws
     { name: null, rawInput: undefined },
     { rawInput: { ServerName: 'dshteam_other', ToolName: 'taskboard_list', Arguments: {} } },
     { _meta: { mcp: { server: 'other', tool: 'taskboard_list' } } },
+    {
+      rawInput: { ServerName: server.name, ToolName: 'taskboard_list', Arguments: {}, extra: true },
+      _meta: { verifiedToolName: 'taskboard_list', permissionEvidence: { call: { rawInput: {} } } },
+    },
   ]) {
     const params = request()
     Object.assign(params.toolCall, patch)
     await resolvePromptPermission(params, { ...scope, review: undefined, handler: manual })
     expect(manual).toHaveBeenLastCalledWith(
-      expect.objectContaining({ toolCall: expect.objectContaining({ title: params.toolCall.title }) }),
+      expect.objectContaining({
+        toolCall: expect.objectContaining({
+          title: params.toolCall.title,
+          ...(params.toolCall.rawInput !== undefined && { rawInput: params.toolCall.rawInput }),
+        }),
+      }),
       expect.anything(),
       expect.anything(),
       undefined,
@@ -133,7 +353,7 @@ it('audits the live lazy MCP target, suppresses human-only routing and withdraws
 })
 
 it('revokes a title-only manual target without granting identity or cancelling independent Agent permissions', async () => {
-  const { lease, server, definitions, listeners } = await antigravityBridge()
+  const { lease, server, definitions, listeners } = await permissionBridge()
   const request: acp.RequestPermissionRequest = {
     sessionId: 'acp',
     toolCall: { toolCallId: 'title-only', title: `${server.name}_target` },

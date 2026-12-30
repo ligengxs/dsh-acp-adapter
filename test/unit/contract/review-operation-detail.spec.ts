@@ -8,6 +8,15 @@ import {
 const privateValue = 'fixture-private-value'
 const hidden = '<redacted>'
 
+it('keeps non-shell command and argv fields out of review history while retaining paths', () => {
+  expect(
+    reviewOperationDetail({
+      kind: 'other',
+      rawInput: { command: 'data', argv: ['also data'], path: 'one', file_path: 'two' },
+    }),
+  ).toEqual({ paths: ['two', 'one'] })
+})
+
 it('keeps the approved command, the boundaries of its argv and explicit paths on a second read', () => {
   const call = {
     kind: 'execute',

@@ -1,5 +1,7 @@
 import type * as acp from '@agentclientprotocol/sdk'
 import type { AcpNativeApprovalService, AcpPermissionFeedback } from '../../../src/domain/policy/permissions.ts'
+import { NO_EXTERNAL_POLICY } from '../../../src/domain/policy/permissions.ts'
+import AcpPermissionPolicy from '../../../src/host/composition/external-permission-policy.ts'
 import type { AcpPermissionQuestionService } from '../../../src/domain/policy/elicitation.ts'
 import { questionTextIn } from '../../../src/contract/permission-question.ts'
 import { profilePermissionHandlers } from '../../../src/host/composition/profile-permissions.ts'
@@ -24,7 +26,7 @@ import * as FileTools from '@deepseek-ai/dsh-tool-fs'
 import * as SearchTools from '@deepseek-ai/dsh-tool-fs-search'
 import * as TodoTool from '@deepseek-ai/dsh-tool-todo'
 import * as NativeRoot from '@deepseek-ai/dsh-tool-registry-native'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import WorkingDirectory from '@deepseek-ai/dsh-working-directory'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
@@ -129,6 +131,97 @@ async function localHost(Filesystem = OfficialLocalFileSystem, Subprocess = Loca
 }
 
 type LocalHost = Awaited<ReturnType<typeof localHost>>
+
+it.each(['ask', 'deny', 'guard', 'allow'] as const)(
+  'still runs Host %s after an audited ACP query grant',
+  async (mode) => {
+    const f = await localHost()
+    const name = 'list_subagent_models'
+    const args = { provider: 'acp-antigravity-acp', model: 'fixture' }
+    const execute = vi.fn(async () => 'models')
+    const definition = defineTool({
+      name,
+      description: 'Fixture model query',
+      parameters: { provider: { type: 'string' }, model: { type: 'string' } },
+      output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+      execute,
+    })
+    await f.ctx.plugin(AcpPermissionPolicy)
+    f.ctx.tools.register(definition)
+    f.ctx.get('acpPermissionPolicy', false)!.declareReadOnlyQuery(f.ctx, definition, {
+      matchesArguments: (input) => input?.provider === args.provider && input.model === args.model,
+    })
+    const hostAsk = vi.fn(async () => 'rejected' as const)
+    f.ctx.provide('approval', { request: hostAsk } as never)
+    const pre = vi.fn()
+    f.ctx.on('tools/pre-execute', async (exec, next) => {
+      if (exec.name !== name) return next()
+      pre(exec.arguments)
+      return mode === 'ask' || mode === 'deny' ? { kind: mode, reason: 'Host policy' } : next()
+    })
+    const guard = vi.fn(() => 'Host guard')
+    if (mode === 'guard') f.agent.ctx.tools.guard(guard)
+    f.refresh()
+    const { lease, client } = await f.open('antigravity')
+    const append = vi.fn(async () => {})
+    const card = vi.fn<AcpNativeApprovalService['request']>(async () => 'rejected')
+    const { onPermissionRequest } = profilePermissionHandlers(
+      'owner',
+      { name: 'Fixture', command: 'unused', args: [], env: {} },
+      'antigravity',
+      {
+        questions: () => ({
+          getAgent: () => f.agent,
+          approval: { request: card, evaluateBinary: async () => NO_EXTERNAL_POLICY },
+        }),
+        reviewScope: () => undefined,
+        reviewActivity: new SessionReviewActivity(() => {}),
+        reviewModels: () => undefined,
+        sidecar: { append } as never,
+        log: undefined,
+      },
+    )
+    const response = await resolvePromptPermission(
+      {
+        sessionId: 'query',
+        toolCall: {
+          toolCallId: 'id',
+          name: 'call_mcp_tool',
+          title: 'MCP Tool ' + name,
+          kind: 'execute',
+          rawInput: { ServerName: lease.servers[0]!.name, ToolName: name, Arguments: args },
+        },
+        options: [
+          { optionId: 'yes', kind: 'allow_once', name: 'Allow' },
+          { optionId: 'no', kind: 'reject_once', name: 'Deny' },
+        ],
+      },
+      {
+        lease: () => lease,
+        signal: undefined,
+        review: undefined,
+        snapshots: new Map(),
+        reviewedOperations: new WeakMap(),
+        agent: () => undefined,
+        verifiedCwd: () => undefined,
+        isCurrent: () => true,
+        rememberFeedback() {},
+        handler: onPermissionRequest!,
+        onPermissionCheck: undefined,
+      },
+    )
+    expect(response.outcome).toEqual({ outcome: 'selected', optionId: 'yes' })
+    expect(append).toHaveBeenCalledTimes(2)
+    expect(card).not.toHaveBeenCalled()
+    expect(pre).not.toHaveBeenCalled()
+    const result = await client.callTool({ name, arguments: args })
+    expect(pre).toHaveBeenCalledExactlyOnceWith(args)
+    expect(hostAsk).toHaveBeenCalledTimes(mode === 'ask' ? 1 : 0)
+    expect(guard).toHaveBeenCalledTimes(mode === 'guard' ? 1 : 0)
+    expect(execute).toHaveBeenCalledTimes(mode === 'allow' ? 1 : 0)
+    expect(!!result.isError).toBe(mode !== 'allow')
+  },
+)
 
 async function mountExecHost(f: LocalHost, config: { allowHostSwitch?: boolean; style?: string } = {}) {
   const host = createRequire(createRequire(import.meta.url).resolve('@deepseek-ai/dsh/package.json'))
@@ -362,6 +455,26 @@ it.each(['claude', 'codex', 'devin', 'opencode', 'codebuddy', 'antigravity'] as 
     expect(ask).toHaveBeenCalledOnce()
   },
 )
+
+it('preflights only direct lazy Antigravity patches and preserves execute policy denials', async () => {
+  const { run, server, malformed } = await patchApproval('antigravity')
+  const f = patchPolicy('antigravity')
+  const call = { handler: f.handler, tool: 'call_mcp_tool', title: 'MCP Tool apply_patch', kind: 'execute' as const }
+  const envelope = (args: unknown) => ({ ServerName: server, ToolName: 'apply_patch', Arguments: args })
+  expect((await run(envelope(malformed), call)).checks).toEqual(['invalid-patch'])
+  expect(f.evaluate).not.toHaveBeenCalled()
+  const input = { input: patchInput }
+  f.evaluate.mockResolvedValueOnce('deny-once')
+  expect((await run(envelope(input), call)).result).toEqual({ outcome: 'selected', optionId: 'decline-this' })
+  expect(f.evaluate.mock.calls[0]![0].params.toolCall).toMatchObject({ kind: 'execute', rawInput: input })
+  expect(f.ask).not.toHaveBeenCalled()
+  f.evaluate.mockResolvedValueOnce('allow-once')
+  await run(undefined, { ...call, snapshot: envelope(malformed) })
+  expect(f.ask).toHaveBeenCalledOnce()
+  const policy = f.evaluate.mock.calls[1]![0]
+  expect(policy.dshTool).toBeUndefined()
+  expect(policy.params.toolCall.rawInput).toEqual(envelope(malformed))
+})
 
 it('summarizes a sandbox patch for human review without granting the requested access automatically', async () => {
   const { run, server } = await patchApproval('antigravity', await localHost(undefined, undefined, true))

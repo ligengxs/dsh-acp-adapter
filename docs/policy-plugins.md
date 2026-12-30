@@ -62,14 +62,40 @@ export async function apply(ctx: Context): Promise<void> {
 
 规则应传递 `request.signal` 并在取消时释放资源。不要打开审批 UI、调用 `approval.request()` 或重新执行工具。Agent 提供的参数不能证明策略、身份或授权。
 
+## 声明只读查询
+
+适配器已移除工具名白名单。只有可信 Host 插件才能声明低风险只读查询。请把注册工具时持有的同一个 `ToolDefinition` 对象传给下例。按名称重新查询可能取得同名替代工具。不要为来源不明的 MCP 工具声明权限。
+
+```ts
+import type { Context } from '@deepseek-ai/cordis'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type {} from '@zaimokuza/dsh-acp-adapter/permission-policy'
+
+export const inject = ['tools', 'acpPermissionPolicy']
+
+export function declareModelQuery(ctx: Context, definition: ToolDefinition) {
+  return ctx.acpPermissionPolicy.declareReadOnlyQuery(ctx, definition, {
+    matchesArguments: (args) =>
+      args?.provider === 'acp-antigravity-acp' &&
+      Object.keys(args).every((key) => key === 'provider'),
+  })
+}
+```
+
+在声明插件的 `apply` 中调用 `const handle = declareModelQuery(ctx, definition)`。声明绑定当前策略服务、工具服务和定义对象。调用 `handle.dispose()` 可手动撤销。卸载声明插件或策略服务也会撤销。重新声明前先撤销旧声明。显式主机、带 `resolveHost` 或 `origin` 的定义不能登记。
+
+可选的 `matchesArguments` 接收核验后解包的参数副本，未提供参数时接收 `undefined`。仅同步返回 `true` 才匹配。返回 `false`、抛错或路径等别名冲突时，声明不生效。省略检查会涵盖该定义的所有合格参数，请先确认其风险。
+
+仅 Antigravity 的无歧义请求可用此声明。必须恰有一个 `allow_once` 和一个 `reject_once`，且外部策略链未作决定。直接返回 `not-applicable` 会交回原审批流程。拒绝或取消优先。成功代答的审计记录含 `decisionVia: 'external-policy'` 和 `note: 'antigravity-declared-read-only-query'`。审计写入失败会取消请求。声明不改变 DSH 对实际调用的审批或守卫。
+
 ## DSH 补丁预检
 
-收到 `session/request_permission` 时，适配器先确认当前 MCP 连接中的 `apply_patch` 来自 DSH 官方文件工具，并加载该工具实际使用的解析器。参数必须由这条请求直接提供，位于 `rawInput` 或经严格核实的 MCP 包装内（CodeBuddy 的 `rawInput.params`、Codex 的 `rawInput.arguments`）。自动语法拒绝只适用于仅含非空字符串字段 `input` 的请求，上限为 262,144 个 UTF-16 代码单元。策略和审批卡可能看到此前工具更新补充的参数。由于这些内容可能还没传完，适配器不会仅凭它们判定语法错误。预检不读写目标文件，也不判断补丁能否应用到当前文件。
+收到 `session/request_permission` 时，适配器先确认当前 MCP 连接中的 `apply_patch` 来自 DSH 官方文件工具，并加载该工具实际使用的解析器。参数必须由这条请求直接提供，位于 `rawInput` 或经严格核实的 MCP 包装内（CodeBuddy 的 `rawInput.params`、Codex 的 `rawInput.arguments`、Antigravity 的 `rawInput.Arguments`）。自动语法拒绝只适用于仅含非空字符串字段 `input` 的请求，上限为 262,144 个 UTF-16 代码单元。策略和审批卡可能看到此前工具更新补充的参数。由于这些内容可能还没传完，适配器不会仅凭它们判定语法错误。预检不读写目标文件，也不判断补丁能否应用到当前文件。
 
 启用「执行主机」后，插件仍可预检由 DSH 官方 `switch` 模式包装的工具，前提是能核实原工具、参数定义和执行函数均未被替换。预检不会选择主机、建立 SSH 连接或放宽授权。自定义路由、显式主机参数或无法核实的包装不会触发自动语法拒绝。
 
 - 语法明确无效时，适配器在进入策略链之前选择唯一的 `reject_once`。没有唯一选项时取消该请求。两种情况都不会弹卡，也不会授予权限。
-- 身份和参数明确时，策略收到的 `params.toolCall.rawInput.input` 保留完整补丁，包括从上述两类包装中解出的正文。文件清单仅供人工查看。附带字符串 `toolSummary` 时仍可生成清单。超过解析上限的完整补丁继续交给策略。
+- 身份和参数明确时，策略收到的 `params.toolCall.rawInput.input` 保留完整补丁，包括从上述包装中解出的正文。文件清单仅供人工查看。附带字符串 `toolSummary` 时仍可生成清单。超过解析上限的完整补丁继续交给策略。
 - 本连接的工具身份相互冲突、补丁正文缺失或参数有歧义时，策略不能自动允许。人工确认仍受撤权约束。Agent 自带的同名工具不会仅凭名称认作 DSH 工具。
 - 策略事件仍由原始选项决定。可展开的补丁卡片使用 DSH 的固定选项问答，不能只靠监听原生 `approval/request` 管控 ACP 请求。DSH 在执行工具时仍独立检查权限。
 - 当前审批回执只包含选项 ID 或取消结果。简短的语法提示随同一 Agent、同一 ACP 会话的下一次独立 `session/prompt` 发送。中断或更换会话可能丢弃提示。

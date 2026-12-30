@@ -188,6 +188,25 @@ describe('native ACP permission bridge', () => {
     }
   })
 
+  it('discloses opaque MCP fields on multi-choice questions without interpreting command aliases', async () => {
+    const ask = vi.fn<AcpNativeUserQuestionService['ask']>(async () => ({ answers: [] }))
+    const name = 'future_lookup'
+    const rawInput = { command: 'data', argv: ['more'], description: 'label', cwd: 'value' }
+    await createAcpNativePermissionHandler({
+      getAgent: () => livePermissionAgent,
+      userQuestions: { ask },
+      verifiedToolName: name,
+    })({
+      ...params([option('a', 'Allow', 'allow_once'), option('all', 'Always allow', 'allow_always')]),
+      toolCall: { toolCallId: 'mcp', kind: 'execute', name, rawInput },
+    })
+    const question = ask.mock.lastCall![0].questions[0]!
+    expect(question.question).toContain(name)
+    expect(question.question).toContain(JSON.stringify(rawInput, null, 2))
+    expect(question.question).not.toMatch(/Command:|Command details were not provided/)
+    expect(question.detail).toContain(JSON.stringify({ rawInput }, null, 2))
+  })
+
   it('makes missing command details explicit on the native approval card', async () => {
     const approval = { request: vi.fn(async () => 'rejected' as const) }
     const handler = createAcpNativePermissionHandler({ approval, getAgent: () => livePermissionAgent })

@@ -1,6 +1,7 @@
 import { hasModelSpecificConfiguration } from '../../agents/compatibility.ts'
 import { codexMessageForkMeta } from '../../agents/codex.ts'
 import { isAntigravityStep, type AcpHistoryForkPoint } from '../../contract/fork-point.ts'
+import { deliverPermissionResponse } from './permission-response.ts'
 import { antigravityPeer, type AntigravityIdentity } from '../../agents/antigravity.ts'
 /**
  * ACP 协议连接（自 acp-client.ts 切出的协议半；进程半——spawn、stdio 泵、
@@ -1221,7 +1222,17 @@ export class AcpClientConnection {
             // 审批桥接入前 fail closed（对齐 sdk-contract 先例）
             return { outcome: { outcome: 'cancelled' } }
           }
-          return this.observePermissionCheck(params.sessionId, () => handler(params))
+          // The runtime and pending-check bookkeeping both yield after selection.
+          // Recheck on the final synchronous path returning that selection to the SDK.
+          return this.observePermissionCheck(params.sessionId, () => handler(params)).then((response) =>
+            deliverPermissionResponse(
+              response,
+              () =>
+                this.hostOperationsAllowed() &&
+                this.activeSessionIds.has(params.sessionId) &&
+                this.activePromptSessionIds.has(params.sessionId),
+            ),
+          )
         })
         // Elicitation is handled only when the full host broker + Remote + UI seam
         // is present; otherwise the standard decline response remains fail-closed.

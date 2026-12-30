@@ -1,5 +1,8 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import { agentCarrier } from '@deepseek-ai/dsh-agent'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { installReadOnlyQueries, type ReadOnlyQueryOptions } from '../tools/read-only-query.ts'
+export type { ReadOnlyQueryOptions } from '../tools/read-only-query.ts'
 import {
   readExternalPolicyDecision,
   type AcpElicitationPolicyRequest,
@@ -77,13 +80,14 @@ function snapshot<T>(facts: T): T {
 
 /**
  * Host-local dispatch only. The existing permission handler owns asked/decided
- * audit, response mapping, and complete human fallback; this service owns no
- * authorization state or persistence.
+ * audit, response mapping, and complete human fallback. Declarations live
+ * only for the lifetime of this service and their declaring plugin.
  */
 export default class AcpPermissionPolicy extends Service {
   private accepting = true
   private readonly lifetime = new AbortController()
   private readonly active = new Set<Promise<void>>()
+  private readonly queries = installReadOnlyQueries(this)
 
   constructor(ctx: Context) {
     super(ctx, 'acpPermissionPolicy')
@@ -97,6 +101,11 @@ export default class AcpPermissionPolicy extends Service {
       },
       'dsh-acp: drain registered permission policies',
     )
+  }
+
+  /** Declare the exact definition owned by a trusted Host plugin, never a name lookup. */
+  declareReadOnlyQuery(owner: Context, definition: ToolDefinition, options: ReadOnlyQueryOptions = {}) {
+    return this.queries.declare(owner, definition, options, this.lifetime.signal)
   }
 
   evaluate(request: AcpExternalPolicyRequest, onChainEnd?: () => void): Promise<AcpExternalPolicyDecision> {

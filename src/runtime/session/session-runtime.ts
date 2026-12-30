@@ -16,6 +16,7 @@ import { codexElicitationPolicyAvailable } from '../../agents/codex.ts'
 import { codexOnceApproval } from '../../domain/policy/elicitation.ts'
 import {
   mergeToolCallSnapshot,
+  changedMcpIdentity,
   raceAbort,
   resolvePromptPermission,
   type PendingPermission,
@@ -142,7 +143,11 @@ export interface AcpSessionRuntimeOptions {
     onPolicyDenial?: (feedback: AcpPermissionFeedback) => void,
     reviewContext?: AcpPermissionReviewContext,
     verifiedToolName?: string,
-    hints?: { readonly humanReviewOnly?: true; readonly patchTargets?: readonly AcpPatchTarget[] },
+    hints?: {
+      readonly humanReviewOnly?: true
+      readonly patchTargets?: readonly AcpPatchTarget[]
+      readonly readOnlyQueryCurrent?: () => boolean
+    },
   ) => Promise<acp.RequestPermissionResponse>
   readonly onPermissionCheck?: (
     check: AcpPermissionCheck,
@@ -2105,14 +2110,21 @@ export class AcpSessionRuntime {
         const next = mergeToolCallSnapshot(prior, update)
         snapshots.set(update.toolCallId, next)
         const pending = prior && this.reviewedOperations.get(prior)
-        if (pending) {
+        if (prior && pending) {
+          this.reviewedOperations.delete(prior)
           // Compare to the permission payload, which can override an earlier
           // snapshot. Once invalidated, even an identical update cannot revive it.
           const patched = mergeToolCallSnapshot(pending.call, update)
           const changed = (['kind', 'name', 'title', 'rawInput', 'content', 'locations', '_meta'] as const).some(
             (key) => !isDeepStrictEqual(pending.call[key], patched[key]),
           )
-          if (changed || patched.status === 'completed' || patched.status === 'failed') pending.controller.abort()
+          if (
+            changed ||
+            changedMcpIdentity(pending.call, update) ||
+            patched.status === 'completed' ||
+            patched.status === 'failed'
+          )
+            pending.controller.abort()
           else this.reviewedOperations.set(next, pending)
         }
       }

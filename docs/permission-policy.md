@@ -67,7 +67,9 @@ DSH 默认使用 `ask`。`never` 会直接拒绝需要原生审批的请求。`d
 
 ## Antigravity 的项目命令授权
 
-在 Antigravity 中，工具桥核实当前连接和工具定义后，适配器可自动答复 `taskboard_list`、`taskboard_get`、`taskboard_comments` 和 `list_agents` 的单次请求。仅在审计可用、选项为一次允许和一次拒绝、且[外部策略](policy-plugins.md)未作决定时生效。规则可直接返回 `not-applicable` 阻止此默认放行。DSH 执行时仍检查沙箱、权限和守卫。看板写入、创建子代理、原生命令和文件操作不在此列表中。
+Antigravity 不再按工具名自动放行。升级后，`taskboard_list`、`taskboard_get`、`taskboard_comments` 和 `list_agents` 也可能弹出审批卡。`list_subagent_models` 等查询会显示工具名和参数。通用 MCP 包装中的 `execute` 不代表 shell 命令。
+
+可信 Host 插件可为注册时的同一个 `ToolDefinition` 对象[声明只读查询](policy-plugins.md#声明只读查询)。仅当工具桥核实当前连接、定义和参数，外部策略未作决定，选项只有一次允许和一次拒绝，且审计写入成功时，适配器才可代答一次。撤销声明或替换定义会阻止待答授权。DSH 在执行时仍检查沙箱、审批和守卫。
 
 命令和 MCP 工具分别授权。即使 CLI 保存了 Global Allow 或 Project 规则，ACP 在新会话或重连时仍可能询问。插件不提供按项目记住命令的选项。若需人工确认，请保留 Agent 的询问规则。
 

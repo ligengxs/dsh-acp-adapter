@@ -4,7 +4,17 @@ import type { AcpPatchTarget, AcpPermissionFeedback } from '../../domain/policy/
 import type { AcpPermissionCheck } from '../../domain/policy/permission-check.ts'
 import type { AcpHostToolControlOutcome } from '../../contract/tool-control-outcome.ts'
 
+/** Local to the checked request. Never serialize tool arguments into the bridge audit. */
+export const permissionEvidence = Symbol('permission-evidence')
+
 export interface PermissionInspection extends AcpPermissionCheck {
+  readonly [permissionEvidence]?: {
+    readonly call: acp.ToolCallUpdate
+    readonly wrappedArguments?: Record<string, unknown>
+    readonly readOnlyQueryCurrent?: () => boolean
+  }
+  /** An explicit MCP claim without a matching local target cannot grant identity. */
+  readonly unverifiedMcp?: true
   /** Only a live definition with matching structured MCP identity qualifies. */
   readonly verifiedToolName?: string
   readonly response?: acp.RequestPermissionResponse
@@ -76,9 +86,14 @@ export interface AcpMcpLease {
   inspectPermission?(
     request: acp.RequestPermissionRequest,
     peerIdentity?: CorrelatedMcpIdentity,
+    /** Fields present on this permission request before merging streaming updates. */
+    directCall?: acp.ToolCallUpdate,
   ): Promise<PermissionInspection> | PermissionInspection
   /** Only for verified DSH apply_patch calls with direct permission arguments. */
-  inspectPatch?(call: acp.ToolCallUpdate):
+  inspectPatch?(
+    call: acp.ToolCallUpdate,
+    wrapped?: Record<string, unknown>,
+  ):
     | {
         readonly denial?: AcpPermissionFeedback
         readonly ambiguous?: true

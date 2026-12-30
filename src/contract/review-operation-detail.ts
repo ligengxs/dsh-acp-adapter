@@ -226,14 +226,33 @@ export function readReviewOperationDetail(input: unknown): AcpReviewOperationDet
   return { ...(command && { command }), ...(argv?.length && { argv }), ...(paths.length > 0 && { paths }) }
 }
 
+/** Only use a native command name when the peer omitted its operation kind. */
+export function isCommandOperation(kind: unknown, name: unknown): boolean {
+  return (
+    kind === 'execute' ||
+    (kind == null && typeof name === 'string' && /^(?:bash|pwsh|shell|exec|run_command)$/iu.test(name))
+  )
+}
+
+/** Aliases for a single target. A move's source and destination can legitimately differ. */
+export const singleTargetPathKeys = [
+  'file_path',
+  'path',
+  'filePath',
+  'filepath',
+  'target_file',
+  'TargetFile',
+  'AbsolutePath',
+  'absolute_path',
+] as const
+
 export function reviewOperationDetail(toolCall: unknown): AcpReviewOperationDetail | undefined {
   const call = object(toolCall)
   if (!call) return undefined
   const raw = call.rawInput
   const input = object(raw)
-  const execute =
-    call.kind === 'execute' || (typeof call.name === 'string' && /^(?:bash|shell|exec|run_command)$/iu.test(call.name))
-  const executable = input?.command ?? input?.cmd ?? input?.CommandLine
+  const execute = isCommandOperation(call.kind, call.name)
+  const executable = execute ? (input?.command ?? input?.cmd ?? input?.CommandLine ?? input?.command_line) : undefined
   const withArgs =
     execute &&
     typeof executable === 'string' &&
@@ -244,32 +263,18 @@ export function reviewOperationDetail(toolCall: unknown): AcpReviewOperationDeta
       : undefined
   const rawPath = (call.kind === 'delete' || call.kind === 'read') && typeof raw === 'string' ? raw : undefined
   const paths: unknown[] = [rawPath]
-  for (const key of [
-    'file_path',
-    'path',
-    'filePath',
-    'filepath',
-    'target_file',
-    'TargetFile',
-    'AbsolutePath',
-    'source_path',
-    'destination_path',
-  ])
-    paths.push(input?.[key])
+  for (const key of [...singleTargetPathKeys, 'source_path', 'destination_path']) paths.push(input?.[key])
   if (call.kind === 'move') for (const key of ['source', 'destination', 'from', 'to']) paths.push(input?.[key])
   if (Array.isArray(call.locations)) for (const loc of call.locations.slice(0, maxPaths)) paths.push(object(loc)?.path)
   if (Array.isArray(call.content))
     for (const item of call.content.slice(0, maxPaths))
       if (object(item)?.type === 'diff') paths.push(object(item)?.path)
   return readReviewOperationDetail({
-    command:
-      execute && typeof raw === 'string'
-        ? raw
-        : (input?.command ??
-          input?.cmd ??
-          input?.CommandLine ??
-          (typeof input?.argv === 'string' ? input.argv : undefined)),
-    argv: Array.isArray(raw) && execute ? raw : (input?.argv ?? (Array.isArray(executable) ? executable : withArgs)),
+    ...(execute && {
+      command:
+        typeof raw === 'string' ? raw : (executable ?? (typeof input?.argv === 'string' ? input.argv : undefined)),
+      argv: Array.isArray(raw) ? raw : (input?.argv ?? (Array.isArray(executable) ? executable : withArgs)),
+    }),
     paths: pathsOf(paths),
   })
 }
